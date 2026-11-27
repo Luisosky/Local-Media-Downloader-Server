@@ -42,7 +42,13 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 ├── docker-compose.yml
 ├── backend/
 │   ├── Dockerfile
+│   ├── pytest.ini
 │   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   ├── tests/
+│   │   ├── test_media_service.py
+│   │   ├── test_security.py
+│   │   └── test_worker_and_api.py
 │   └── app/
 │       ├── __init__.py
 │       ├── main.py
@@ -50,7 +56,8 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       │   ├── __init__.py
 │       │   ├── analyze.py
 │       │   ├── downloads.py
-│       │   └── files.py
+│       │   ├── files.py
+│       │   └── schemas.py
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── ytdlp_service.py
@@ -64,7 +71,8 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       │   └── models.py
 │       └── core/
 │           ├── __init__.py
-│           └── config.py
+│           ├── config.py
+│           └── security.py
 ├── frontend/
 │   ├── Dockerfile
 │   ├── index.html
@@ -94,6 +102,30 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 * **Red local y seguridad:** Mantener IP fija/reservada en el router, abrir solo el puerto necesario en el firewall de la red privada y no exponer el puerto directamente a Internet en la primera versión (usar VPN como Tailscale si se requiere acceso remoto).
 * **Seguridad y límites:** Validar URLs, impedir comandos o flags arbitrarios enviados por el usuario, separar `temporary/` de `downloads/`, usar IDs no predecibles y aplicar límites de concurrencia, tamaño y espacio en disco.
 * **Alcance:** `yt-dlp` aplica a sitios compatibles; no es un descargador universal de cualquier archivo web ni elude DRM, y su uso debe respetar derechos de autor y términos de cada plataforma.
+
+## Ejecución rápida (Fase 1 - Backend y LAN)
+
+### Opción A: Entorno local con Python 3.12
+
+```powershell
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
+```
+
+> Requiere `FFmpeg` / `FFprobe` disponibles en `PATH` (o configurar `FFMPEG_LOCATION`) y dependencias instaladas en `backend/.venv` desde `requirements.txt`.
+
+### Opción B: Docker Compose
+
+```powershell
+docker compose up --build backend
+```
+
+### Acceso desde la red local (LAN)
+
+1. Abre únicamente el puerto TCP `8000` en el perfil de red privada del firewall del servidor (evita exponer el puerto directamente a Internet).
+2. Desde otro dispositivo conectado a la misma LAN, comprueba el estado y la documentación interactiva de FastAPI usando la IP local del servidor:
+   * `http://<IP_LOCAL>:8000/health`
+   * `http://<IP_LOCAL>:8000/docs`
 
 ## Plan de desarrollo por fases
 

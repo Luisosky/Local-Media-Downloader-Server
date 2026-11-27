@@ -4,9 +4,13 @@ services:
     environment:
       BACKEND_HOST: ${BACKEND_HOST:-0.0.0.0}
       BACKEND_PORT: ${BACKEND_PORT:-8000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
       STORAGE_DIR: ${STORAGE_DIR:-/app/storage}
       DATABASE_PATH: ${DATABASE_PATH:-/app/storage/database/downloader.db}
       MAX_CONCURRENT_DOWNLOADS: ${MAX_CONCURRENT_DOWNLOADS:-2}
+      MAX_FILESIZE_MB: ${MAX_FILESIZE_MB:-2048}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-1024}
+      ANALYZE_TIMEOUT_SECONDS: ${ANALYZE_TIMEOUT_SECONDS:-30}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:

@@ -1,11 +1,37 @@
-"""Database model definitions skeleton.
+"""In-memory domain models for Phase 1.
 
-SQLite persistence and schema migrations will be wired in subsequent phases.
+SQLite persistence and schema migrations will be wired in Phase 4.
 """
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
 from typing import Optional
+
+
+def _utc_now() -> datetime:
+    """Return a timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc)
+
+
+class TaskStatus(str, Enum):
+    """Lifecycle states for a download task."""
+
+    QUEUED = "queued"
+    DOWNLOADING = "downloading"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+
+
+class MediaType(str, Enum):
+    """Supported download output categories."""
+
+    VIDEO = "video"
+    AUDIO = "audio"
 
 
 @dataclass
@@ -14,13 +40,23 @@ class DownloadTask:
 
     id: str
     url: str
-    media_type: str
-    status: str = "queued"
+    media_type: MediaType
+    status: TaskStatus = TaskStatus.QUEUED
     title: Optional[str] = None
     format_id: Optional[str] = None
+    quality: str = "best"
+    container: Optional[str] = None
+    audio_bitrate: str = "192"
+    embed_metadata: bool = True
+    download_thumbnail: bool = True
     progress: float = 0.0
+    speed_bytes_per_sec: Optional[float] = None
+    eta_seconds: Optional[int] = None
+    file_id: Optional[str] = None
     error_message: Optional[str] = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+    completed_at: Optional[datetime] = None
 
 
 @dataclass
@@ -29,9 +65,17 @@ class MediaFile:
 
     id: str
     task_id: str
+    title: str
     filename: str
-    file_path: str
-    media_type: str
+    stored_filename: str
+    file_path: Path
+    media_type: MediaType
+    extension: str
     size_bytes: int = 0
-    thumbnail_path: Optional[str] = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    duration_seconds: Optional[float] = None
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    thumbnail_path: Optional[Path] = None
+    created_at: datetime = field(default_factory=_utc_now)
