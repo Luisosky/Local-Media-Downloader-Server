@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Vite
+node_modules/
+dist/
+*.local
+
+# Environment files
+.env
+.env.*.local
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Storage runtime artifacts (keep directory structure via .gitkeep)
+storage/downloads/*
+!storage/downloads/.gitkeep
+storage/thumbnails/*
+!storage/thumbnails/.gitkeep
+storage/temporary/*
+!storage/temporary/.gitkeep
+storage/database/*
+!storage/database/.gitkeep

@@ -1,0 +1,104 @@
+# Local Media Downloader Server
+
+Aplicación web local de descargas multimedia para red doméstica o de oficina. Un equipo central ejecuta `yt-dlp` y `FFmpeg`, gestiona una cola de descargas, almacena los archivos y permite que otros dispositivos en la misma red accedan desde el navegador sin instalar herramientas en cada cliente.
+
+## Stack tecnológico
+
+* **Frontend:** Svelte 5 + Vite + TypeScript + Tailwind CSS
+* **Backend:** Python + FastAPI
+* **Tiempo real:** Server-Sent Events (SSE)
+* **Motor de descarga:** `yt-dlp` (con runtime JS compatible como Deno y `yt-dlp-ejs` cuando el sitio lo requiera)
+* **Procesamiento multimedia:** `FFmpeg` / `FFprobe`
+* **Base de datos:** SQLite
+* **Despliegue:** Docker Compose (sin Traefik en la fase inicial; exposición directa o por red local controlada)
+
+## Flujo de funcionamiento
+
+1. El cliente abre la dirección local del servidor en su navegador (por ejemplo, `http://192.168.1.100:8000` con IP reservada por DHCP).
+2. Pega una URL y solicita analizarla (`POST /api/analyze`).
+3. El backend consulta a `yt-dlp` y devuelve título, miniatura y formatos/resoluciones disponibles.
+4. El usuario elige tipo de contenido (audio/video), formato, calidad y opciones admitidas, y crea la tarea (`POST /api/downloads`).
+5. El gestor de tareas encola el trabajo y el worker ejecuta `yt-dlp` y `FFmpeg` respetando el límite de concurrencia.
+6. La interfaz recibe progreso, velocidad, ETA y estado en tiempo real vía **SSE**.
+7. Al finalizar, el archivo queda disponible en la biblioteca para reproducir o descargar (`GET /api/files/{id}/download`).
+
+## Endpoints base sugeridos
+
+* `POST /api/analyze` — Analiza una URL y retorna metadatos y formatos.
+* `POST /api/downloads` — Registra y encola una tarea de descarga.
+* `GET /api/downloads` — Lista tareas y estados actuales.
+* `GET /api/downloads/{id}` — Consulta el detalle de una tarea.
+* `POST /api/downloads/{id}/cancel` — Cancela una tarea activa o en cola.
+* `GET /api/files` — Lista archivos descargados y metadatos.
+* `GET /api/files/{id}/download` — Entrega el archivo final.
+
+## Estructura del proyecto
+
+```text
+.
+├── .env.example
+├── .gitignore
+├── README.md
+├── docker-compose.yml
+├── backend/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── app/
+│       ├── __init__.py
+│       ├── main.py
+│       ├── api/
+│       │   ├── __init__.py
+│       │   ├── analyze.py
+│       │   ├── downloads.py
+│       │   └── files.py
+│       ├── services/
+│       │   ├── __init__.py
+│       │   ├── ytdlp_service.py
+│       │   ├── media_service.py
+│       │   └── gallery_service.py
+│       ├── workers/
+│       │   ├── __init__.py
+│       │   └── download_worker.py
+│       ├── database/
+│       │   ├── __init__.py
+│       │   └── models.py
+│       └── core/
+│           ├── __init__.py
+│           └── config.py
+├── frontend/
+│   ├── Dockerfile
+│   ├── index.html
+│   ├── package.json
+│   ├── svelte.config.js
+│   ├── tsconfig.json
+│   ├── vite.config.ts
+│   └── src/
+│       ├── App.svelte
+│       ├── app.css
+│       ├── main.ts
+│       ├── components/
+│       ├── pages/
+│       └── services/
+└── storage/
+    ├── downloads/
+    ├── thumbnails/
+    ├── temporary/
+    └── database/
+```
+
+> **Nota:** La base de datos `storage/database/downloader.db` y los archivos multimedia generados en ejecución se crean en tiempo de ejecución y están excluidos del control de versiones mediante `.gitignore`. Los directorios vacíos se conservan en Git mediante archivos `.gitkeep`.
+
+## Requisitos y consideraciones operativas
+
+* **Hardware y red:** Equipo con al menos 8 GB de RAM (16 GB recomendado), SSD para el sistema y almacenamiento suficiente para archivos temporales y finales, conectado preferiblemente por Ethernet.
+* **Red local y seguridad:** Mantener IP fija/reservada en el router, abrir solo el puerto necesario en el firewall de la red privada y no exponer el puerto directamente a Internet en la primera versión (usar VPN como Tailscale si se requiere acceso remoto).
+* **Seguridad y límites:** Validar URLs, impedir comandos o flags arbitrarios enviados por el usuario, separar `temporary/` de `downloads/`, usar IDs no predecibles y aplicar límites de concurrencia, tamaño y espacio en disco.
+* **Alcance:** `yt-dlp` aplica a sitios compatibles; no es un descargador universal de cualquier archivo web ni elude DRM, y su uso debe respetar derechos de autor y términos de cada plataforma.
+
+## Plan de desarrollo por fases
+
+1. **Núcleo backend + red local:** FastAPI, `yt-dlp`, `FFmpeg`, cola con concurrencia limitada y acceso desde otro equipo en la LAN.
+2. **Interfaz Svelte 5:** Análisis de enlaces, vista previa (título, miniatura) y selección de formatos.
+3. **Descargas en tiempo real:** Worker con progreso por SSE, cancelación y separación de archivos temporales/finales.
+4. **Biblioteca y administración:** Historial en SQLite, descarga de archivos, limpieza de temporales y control de espacio.
+5. **Ampliación:** Autenticación/PIN si hay múltiples usuarios y Redis/Celery solo si el volumen de tareas lo exige.

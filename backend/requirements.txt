@@ -1,0 +1,5 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+yt-dlp
+yt-dlp-ejs
