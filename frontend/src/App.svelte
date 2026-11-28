@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import type { HealthResponse } from './types/api';
+  import type { HealthResponse, QueueStats } from './types/api';
   import { ApiError, getHealth } from './services/api';
   import ServerStatusBadge from './components/ServerStatusBadge.svelte';
   import AnalyzerPage from './pages/AnalyzerPage.svelte';
@@ -8,7 +8,9 @@
   let health = $state<HealthResponse | null>(null);
   let healthLoading = $state(false);
   let healthError = $state<string | null>(null);
+  let liveQueueStats = $state<QueueStats | null>(null);
 
+  let queueEpoch = 0;
   let healthController: AbortController | null = null;
 
   function isAbortError(err: unknown): boolean {
@@ -18,6 +20,17 @@
     );
   }
 
+  function onQueueStatsChange(stats: QueueStats) {
+    queueEpoch += 1;
+    liveQueueStats = stats;
+    if (health) {
+      health = {
+        ...health,
+        queue: stats,
+      };
+    }
+  }
+
   async function fetchHealth() {
     if (healthController) {
       healthController.abort();
@@ -25,6 +38,7 @@
     }
 
     const controller = new AbortController();
+    const epochAtStart = queueEpoch;
     healthController = controller;
     healthLoading = true;
     healthError = null;
@@ -34,7 +48,14 @@
       if (healthController !== controller || controller.signal.aborted) {
         return;
       }
-      health = response;
+      const useLiveQueue = liveQueueStats !== null && queueEpoch > epochAtStart;
+      health =
+        useLiveQueue && liveQueueStats
+          ? { ...response, queue: liveQueueStats }
+          : response;
+      if (!useLiveQueue) {
+        liveQueueStats = null;
+      }
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
@@ -97,7 +118,7 @@
             Local Media Downloader
           </h1>
           <p class="text-xs text-slate-400">
-            LAN media analyzer &amp; download queue
+            LAN media analyzer &amp; live SSE download queue
           </p>
         </div>
       </div>
@@ -112,7 +133,7 @@
   </header>
 
   <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-    <AnalyzerPage />
+    <AnalyzerPage {onQueueStatsChange} />
   </main>
 
   <footer class="border-t border-slate-800/70 bg-slate-950/60">
@@ -121,7 +142,7 @@
         Local Media Downloader · Operating on your local LAN server (yt-dlp + FFmpeg).
       </p>
       <p class="text-slate-500">
-        Phase 2 UI · Live SSE download progress arrives in Phase 3
+        Phase 3 · Live SSE downloads &amp; cancellation (next: Phase 4 SQLite library &amp; cleanup)
       </p>
     </div>
   </footer>

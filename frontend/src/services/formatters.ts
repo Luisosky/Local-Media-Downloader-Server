@@ -1,4 +1,9 @@
-import type { FormatOption, MediaType, QualityPreset } from '../types/api';
+import type {
+  FormatOption,
+  MediaType,
+  QualityPreset,
+  TaskStatus,
+} from '../types/api';
 
 export const VIDEO_CONTAINERS = ['mp4', 'mkv', 'webm'] as const;
 
@@ -185,4 +190,75 @@ export function isValidHttpUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+const CANCELLABLE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'queued',
+  'downloading',
+  'processing',
+]);
+
+const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+]);
+
+/**
+ * Format download throughput in bytes/sec into a clean human-readable speed string.
+ */
+export function formatSpeed(bytesPerSec: number | null | undefined): string {
+  if (
+    bytesPerSec === null ||
+    bytesPerSec === undefined ||
+    !Number.isFinite(bytesPerSec) ||
+    bytesPerSec < 0
+  ) {
+    return '--';
+  }
+
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+/**
+ * Format estimated remaining seconds into compact ETA units (e.g. '12s', '2m 15s', '1h 04m').
+ */
+export function formatEta(seconds: number | null | undefined): string {
+  if (
+    seconds === null ||
+    seconds === undefined ||
+    !Number.isFinite(seconds) ||
+    seconds < 0
+  ) {
+    return '--';
+  }
+
+  const totalSeconds = Math.floor(seconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+  }
+
+  if (minutes > 0) {
+    return `${minutes}m ${String(secs).padStart(2, '0')}s`;
+  }
+
+  return `${secs}s`;
+}
+
+/**
+ * Return true when a task is in a state that allows user cancellation.
+ */
+export function isTaskCancellable(status: TaskStatus): boolean {
+  return CANCELLABLE_TASK_STATUSES.has(status);
+}
+
+/**
+ * Return true when a task has reached a final terminal state.
+ */
+export function isTaskTerminal(status: TaskStatus): boolean {
+  return TERMINAL_TASK_STATUSES.has(status);
 }

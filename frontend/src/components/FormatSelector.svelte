@@ -138,8 +138,11 @@
             ? 'mp4'
             : 'mp3';
 
+    const normalizedTitle = media.title.trim().slice(0, 300) || null;
+
     const payload: CreateDownloadRequest = {
       url: media.url,
+      title: normalizedTitle,
       media_type: mediaType,
       format_id: mode === 'specific' ? selectedFormatId : null,
       quality: mediaType === 'audio' ? 'audio_best' : mode === 'auto' ? videoQuality : 'best',

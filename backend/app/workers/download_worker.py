@@ -1,14 +1,19 @@
 """Bounded-concurrency asynchronous download queue and worker pool."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import errno
 import logging
+import os
 from pathlib import Path
+import secrets
 import shutil
 import threading
-from typing import Optional
+import time
+from typing import Any, AsyncIterator, Optional
 
-from app.api.schemas import CreateDownloadRequest
+from app.api.schemas import CreateDownloadRequest, DownloadTaskResponse
 from app.core.config import Settings
 from app.core.security import (
     check_free_disk_space,
@@ -34,8 +39,40 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _promote_file_safely(src: Path, dest: Path, allowed_dir: Path) -> Path:
+    """Atomically promote src to dest inside allowed_dir, handling cross-device EXDEV."""
+    resolved_dest = ensure_path_within_directory(dest, allowed_dir)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source file does not exist: {src}")
+
+    resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, resolved_dest)
+        return resolved_dest
+    except OSError as exc:
+        is_exdev = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+        if not is_exdev:
+            raise
+
+    staging_name = f".{resolved_dest.name}.{secrets.token_hex(6)}.tmp"
+    staging_path = ensure_path_within_directory(
+        resolved_dest.parent / staging_name, allowed_dir
+    )
+    try:
+        shutil.copyfile(src, staging_path)
+        os.replace(staging_path, resolved_dest)
+    except BaseException:
+        staging_path.unlink(missing_ok=True)
+        raise
+
+    src.unlink(missing_ok=True)
+    return resolved_dest
+
+
 class DownloadWorker:
     """Manages queued download tasks with bounded concurrency."""
+
+    _promote_file_safely = staticmethod(_promote_file_safely)
 
     def __init__(
         self,
@@ -53,14 +90,23 @@ class DownloadWorker:
         self._tasks: dict[str, DownloadTask] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_tasks: list[asyncio.Task[None]] = []
+        self._active_task_ids: set[str] = set()
         self._active_count = 0
         self._running = False
 
+        self._state_lock = threading.Lock()
+        self._subscribers_lock = threading.Lock()
+        self._subscribers: set[asyncio.Queue[Optional[dict[str, Any]]]] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._last_progress_broadcast: dict[str, float] = {}
+
     async def start(self) -> None:
-        """Start the configured number of concurrent worker coroutines."""
+        """Start worker coroutines after ensuring storage dirs and cleaning orphans."""
         if self._running:
             return
+        self._loop = asyncio.get_running_loop()
         self.settings.ensure_storage_dirs()
+        self._cleanup_temporary_dir()
         self._running = True
         self._worker_tasks = [
             asyncio.create_task(self._worker_loop(idx), name=f"download-worker-{idx}")
@@ -68,9 +114,11 @@ class DownloadWorker:
         ]
 
     async def stop(self) -> None:
-        """Cancel active downloads and stop all worker coroutines gracefully."""
+        """Cancel active downloads, stop workers, and notify open SSE subscribers."""
         self._running = False
-        for cancel_event in self._cancel_events.values():
+        with self._state_lock:
+            cancel_events = list(self._cancel_events.values())
+        for cancel_event in cancel_events:
             cancel_event.set()
 
         for worker_task in self._worker_tasks:
@@ -80,7 +128,148 @@ class DownloadWorker:
             await asyncio.gather(*self._worker_tasks, return_exceptions=True)
 
         self._worker_tasks.clear()
-        self._active_count = 0
+        with self._state_lock:
+            self._active_task_ids.clear()
+            self._active_count = 0
+            self._last_progress_broadcast.clear()
+
+        await self._broadcast_shutdown_sentinel()
+
+    def _cleanup_temporary_dir(self) -> None:
+        """Remove orphaned files and directories inside temporary_dir except .gitkeep."""
+        temp_root = self.settings.temporary_dir
+        if not temp_root.is_dir():
+            return
+
+        for entry in list(temp_root.iterdir()):
+            if entry.name == ".gitkeep":
+                continue
+            try:
+                if entry.is_symlink() or entry.is_file():
+                    entry.unlink(missing_ok=True)
+                elif entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to remove orphaned temporary entry %s: %s", entry, exc)
+
+    @asynccontextmanager
+    async def subscribe(
+        self,
+    ) -> AsyncIterator[asyncio.Queue[Optional[dict[str, Any]]]]:
+        """Subscribe to live task updates with a bounded non-blocking queue."""
+        queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=100)
+        with self._subscribers_lock:
+            self._subscribers.add(queue)
+        try:
+            yield queue
+        finally:
+            with self._subscribers_lock:
+                self._subscribers.discard(queue)
+
+    def _dispatch_to_subscribers(self, payload: Optional[dict[str, Any]]) -> None:
+        """Push an SSE payload or shutdown sentinel to all active subscriber queues."""
+        with self._subscribers_lock:
+            subscribers = list(self._subscribers)
+
+        for queue in subscribers:
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+    def _publish_event(self, payload: Optional[dict[str, Any]]) -> None:
+        """Schedule event dispatch safely on the worker's event loop."""
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._loop = loop
+            except RuntimeError:
+                return
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._dispatch_to_subscribers, payload)
+        except RuntimeError:
+            pass
+
+    async def _broadcast_shutdown_sentinel(self) -> None:
+        """Flush pending callbacks and deliver None sentinel to close SSE streams."""
+        loop = self._loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if loop is not None and not loop.is_closed() and loop is running_loop:
+            done = loop.create_future()
+
+            def _send_sentinel() -> None:
+                try:
+                    self._dispatch_to_subscribers(None)
+                finally:
+                    if not done.done():
+                        done.set_result(None)
+
+            loop.call_soon_threadsafe(_send_sentinel)
+            await done
+        else:
+            self._dispatch_to_subscribers(None)
+
+    def _get_queue_stats_locked(self) -> dict[str, int]:
+        """Compute queue metrics while holding _state_lock."""
+        queued_count = sum(
+            1 for task in self._tasks.values() if task.status == TaskStatus.QUEUED
+        )
+        return {
+            "max_concurrent_downloads": self.settings.max_concurrent_downloads,
+            "active": len(self._active_task_ids),
+            "queued": queued_count,
+        }
+
+    def _build_task_update_payload_locked(self, task: DownloadTask) -> dict[str, Any]:
+        """Serialize a task_update event payload while holding _state_lock."""
+        return {
+            "event": "task_update",
+            "task_id": task.id,
+            "data": {
+                "task": DownloadTaskResponse.from_model(task).model_dump(mode="json"),
+                "queue": self._get_queue_stats_locked(),
+            },
+        }
+
+    def get_snapshot_payload(self) -> dict[str, Any]:
+        """Return serialized snapshot of all tasks and queue metrics."""
+        with self._state_lock:
+            tasks = sorted(
+                self._tasks.values(), key=lambda t: t.created_at, reverse=True
+            )
+            return {
+                "tasks": [
+                    DownloadTaskResponse.from_model(task).model_dump(mode="json")
+                    for task in tasks
+                ],
+                "queue": self._get_queue_stats_locked(),
+            }
+
+    def get_task_update_payload(self, task_id: str) -> Optional[dict[str, Any]]:
+        """Return serialized task_update data for a single task ID."""
+        validate_entity_id(task_id)
+        with self._state_lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return None
+            return {
+                "task": DownloadTaskResponse.from_model(task).model_dump(mode="json"),
+                "queue": self._get_queue_stats_locked(),
+            }
 
     async def enqueue(
         self, request: CreateDownloadRequest, validated_url: str
@@ -92,11 +281,15 @@ class DownloadWorker:
 
         now = _utc_now()
         task_id = generate_entity_id()
+        initial_title = (
+            request.title.strip() or None if request.title is not None else None
+        )
         task = DownloadTask(
             id=task_id,
             url=validated_url,
             media_type=request.media_type,
             status=TaskStatus.QUEUED,
+            title=initial_title,
             format_id=request.format_id,
             quality=request.quality,
             container=request.container,
@@ -107,8 +300,12 @@ class DownloadWorker:
             updated_at=now,
         )
 
-        self._tasks[task_id] = task
-        self._cancel_events[task_id] = threading.Event()
+        with self._state_lock:
+            self._tasks[task_id] = task
+            self._cancel_events[task_id] = threading.Event()
+            payload = self._build_task_update_payload_locked(task)
+
+        self._publish_event(payload)
         await self._queue.put(task_id)
         return task
 
@@ -116,56 +313,58 @@ class DownloadWorker:
         self, status: Optional[TaskStatus] = None
     ) -> list[DownloadTask]:
         """List download tasks sorted newest first, optionally filtered by status."""
-        tasks = list(self._tasks.values())
-        if status is not None:
-            tasks = [t for t in tasks if t.status == status]
+        with self._state_lock:
+            tasks = list(self._tasks.values())
+            if status is not None:
+                tasks = [t for t in tasks if t.status == status]
         tasks.sort(key=lambda t: t.created_at, reverse=True)
         return tasks
 
     def get_task(self, task_id: str) -> Optional[DownloadTask]:
         """Look up a download task by validated ID."""
         validate_entity_id(task_id)
-        return self._tasks.get(task_id)
+        with self._state_lock:
+            return self._tasks.get(task_id)
 
     async def cancel(self, task_id: str) -> DownloadTask:
         """Request cancellation of a queued or active download task."""
         validate_entity_id(task_id)
-        task = self._tasks.get(task_id)
-        if task is None:
-            raise KeyError(f"Download task '{task_id}' was not found.")
+        payload: Optional[dict[str, Any]] = None
+        with self._state_lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise KeyError(f"Download task '{task_id}' was not found.")
 
-        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-            raise ValueError(
-                f"Cannot cancel task in terminal status '{task.status.value}'."
-            )
+            if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+                raise ValueError(
+                    f"Cannot cancel task in terminal status '{task.status.value}'."
+                )
 
-        if task.status == TaskStatus.CANCELLED:
-            return task
+            if task.status in (TaskStatus.CANCELLED, TaskStatus.CANCELLING):
+                return task
 
-        cancel_event = self._cancel_events.get(task_id)
-        if cancel_event is not None:
-            cancel_event.set()
+            cancel_event = self._cancel_events.get(task_id)
+            if cancel_event is not None:
+                cancel_event.set()
 
-        now = _utc_now()
-        if task.status == TaskStatus.QUEUED:
-            task.status = TaskStatus.CANCELLED
-            task.completed_at = now
-        elif task.status in (TaskStatus.DOWNLOADING, TaskStatus.PROCESSING):
-            task.status = TaskStatus.CANCELLING
+            now = _utc_now()
+            if task.status == TaskStatus.QUEUED:
+                task.status = TaskStatus.CANCELLED
+                task.speed_bytes_per_sec = None
+                task.completed_at = now
+            elif task.status in (TaskStatus.DOWNLOADING, TaskStatus.PROCESSING):
+                task.status = TaskStatus.CANCELLING
 
-        task.updated_at = now
+            task.updated_at = now
+            payload = self._build_task_update_payload_locked(task)
+
+        self._publish_event(payload)
         return task
 
     def get_queue_stats(self) -> dict[str, int]:
         """Return live concurrency and queue depth metrics."""
-        queued_count = sum(
-            1 for task in self._tasks.values() if task.status == TaskStatus.QUEUED
-        )
-        return {
-            "max_concurrent_downloads": self.settings.max_concurrent_downloads,
-            "active": self._active_count,
-            "queued": queued_count,
-        }
+        with self._state_lock:
+            return self._get_queue_stats_locked()
 
     async def _worker_loop(self, worker_index: int) -> None:
         """Continuously dequeue and process download tasks."""
@@ -176,26 +375,42 @@ class DownloadWorker:
                 break
 
             try:
-                task = self._tasks.get(task_id)
-                cancel_event = self._cancel_events.get(task_id)
-                if (
-                    task is None
-                    or cancel_event is None
-                    or task.status == TaskStatus.CANCELLED
-                    or cancel_event.is_set()
-                ):
-                    if task is not None and task.status != TaskStatus.CANCELLED:
-                        now = _utc_now()
-                        task.status = TaskStatus.CANCELLED
-                        task.updated_at = now
-                        task.completed_at = now
+                cancel_payload: Optional[dict[str, Any]] = None
+                skip_task = False
+                with self._state_lock:
+                    task = self._tasks.get(task_id)
+                    cancel_event = self._cancel_events.get(task_id)
+                    if (
+                        task is None
+                        or cancel_event is None
+                        or task.status == TaskStatus.CANCELLED
+                        or cancel_event.is_set()
+                    ):
+                        if task is not None and task.status != TaskStatus.CANCELLED:
+                            now = _utc_now()
+                            task.status = TaskStatus.CANCELLED
+                            task.speed_bytes_per_sec = None
+                            task.updated_at = now
+                            task.completed_at = now
+                            cancel_payload = self._build_task_update_payload_locked(task)
+                        skip_task = True
+                    else:
+                        self._active_task_ids.add(task.id)
+                        self._active_count = len(self._active_task_ids)
+
+                if skip_task:
+                    if cancel_payload is not None:
+                        self._publish_event(cancel_payload)
                     continue
 
-                self._active_count += 1
+                assert task is not None and cancel_event is not None
                 try:
                     await self._process_task(task, cancel_event)
                 finally:
-                    self._active_count -= 1
+                    with self._state_lock:
+                        self._active_task_ids.discard(task.id)
+                        self._active_count = len(self._active_task_ids)
+                        self._last_progress_broadcast.pop(task.id, None)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -203,24 +418,134 @@ class DownloadWorker:
             finally:
                 self._queue.task_done()
 
+    @staticmethod
+    def _cleanup_task_artifacts(
+        promoted_paths: list[Path],
+        task_temp_dir: Path,
+        *,
+        registration_completed: bool,
+    ) -> None:
+        """Rollback un-registered destination files and delete the task temp directory."""
+        if not registration_completed:
+            for promoted in promoted_paths:
+                try:
+                    promoted.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Failed to rollback promoted file %s: %s",
+                        promoted,
+                        cleanup_exc,
+                    )
+        shutil.rmtree(task_temp_dir, ignore_errors=True)
+
+    def _finalize_aborted_task(
+        self,
+        task: DownloadTask,
+        cancel_event: threading.Event,
+        promoted_paths: list[Path],
+        task_temp_dir: Path,
+        *,
+        registration_completed: bool,
+        force_cancelled: bool,
+        error_message: Optional[str] = None,
+    ) -> None:
+        """Clean up artifacts and transition task to CANCELLED or FAILED atomically."""
+        self._cleanup_task_artifacts(
+            promoted_paths, task_temp_dir, registration_completed=registration_completed
+        )
+        with self._state_lock:
+            self._active_task_ids.discard(task.id)
+            self._active_count = len(self._active_task_ids)
+            self._last_progress_broadcast.pop(task.id, None)
+            is_cancelled = (
+                force_cancelled
+                or cancel_event.is_set()
+                or task.status in (TaskStatus.CANCELLING, TaskStatus.CANCELLED)
+            )
+            now = _utc_now()
+            task.status = TaskStatus.CANCELLED if is_cancelled else TaskStatus.FAILED
+            task.error_message = None if is_cancelled else error_message
+            task.speed_bytes_per_sec = None
+            task.updated_at = now
+            task.completed_at = now
+            payload = self._build_task_update_payload_locked(task)
+        self._publish_event(payload)
+
     async def _process_task(
         self, task: DownloadTask, cancel_event: threading.Event
     ) -> None:
-        """Execute download, media probing, and final storage promotion."""
+        """Execute download, media probing, and atomic final storage promotion."""
         task_temp_dir = self.settings.temporary_dir / task.id
+        promoted_paths: list[Path] = []
+        registration_completed = False
+
         try:
             check_free_disk_space(
                 self.settings.resolved_storage_dir, self.settings.min_free_disk_mb
             )
 
-            task.status = TaskStatus.DOWNLOADING
-            task.updated_at = _utc_now()
+            with self._state_lock:
+                if cancel_event.is_set() or task.status in (
+                    TaskStatus.CANCELLING,
+                    TaskStatus.CANCELLED,
+                ):
+                    raise DownloadCancelledError("Download cancelled before start.")
+                task.status = TaskStatus.DOWNLOADING
+                task.updated_at = _utc_now()
+                self._last_progress_broadcast.pop(task.id, None)
+                downloading_payload = self._build_task_update_payload_locked(task)
+
+            self._publish_event(downloading_payload)
 
             def _on_progress(progress: DownloadProgress) -> None:
-                task.progress = progress.progress
-                task.speed_bytes_per_sec = progress.speed_bytes_per_sec
-                task.eta_seconds = progress.eta_seconds
-                task.updated_at = _utc_now()
+                payload_to_send: Optional[dict[str, Any]] = None
+                with self._state_lock:
+                    if task.status in (
+                        TaskStatus.CANCELLING,
+                        TaskStatus.CANCELLED,
+                        TaskStatus.COMPLETED,
+                        TaskStatus.FAILED,
+                    ):
+                        return
+
+                    prev_status = task.status
+                    if progress.status == "processing":
+                        new_status = TaskStatus.PROCESSING
+                    elif prev_status == TaskStatus.PROCESSING:
+                        new_status = TaskStatus.PROCESSING
+                    else:
+                        new_status = TaskStatus.DOWNLOADING
+
+                    task.status = new_status
+                    task.progress = progress.progress
+                    if progress.downloaded_bytes is not None:
+                        task.downloaded_bytes = progress.downloaded_bytes
+                    if progress.total_bytes is not None:
+                        task.total_bytes = progress.total_bytes
+                    task.speed_bytes_per_sec = progress.speed_bytes_per_sec
+                    task.eta_seconds = progress.eta_seconds
+                    task.updated_at = _utc_now()
+
+                    now_mono = time.monotonic()
+                    last_broadcast = self._last_progress_broadcast.get(task.id)
+                    status_changed = new_status != prev_status
+                    if new_status == TaskStatus.PROCESSING:
+                        should_broadcast = status_changed
+                    else:
+                        should_broadcast = (
+                            status_changed
+                            or last_broadcast is None
+                            or progress.progress >= 100.0
+                            or (now_mono - last_broadcast)
+                            >= self.settings.sse_progress_interval_seconds
+                        )
+
+                    if should_broadcast:
+                        self._last_progress_broadcast[task.id] = now_mono
+                        payload_to_send = self._build_task_update_payload_locked(task)
+
+                if payload_to_send is not None:
+                    self._publish_event(payload_to_send)
 
             artifact = await self.ytdlp_service.download(
                 task,
@@ -229,12 +554,25 @@ class DownloadWorker:
                 on_progress=_on_progress,
             )
 
-            if cancel_event.is_set():
-                raise DownloadCancelledError("Download cancelled by user.")
+            processing_payload: Optional[dict[str, Any]] = None
+            with self._state_lock:
+                if cancel_event.is_set() or task.status in (
+                    TaskStatus.CANCELLING,
+                    TaskStatus.CANCELLED,
+                ):
+                    raise DownloadCancelledError("Download cancelled by user.")
 
-            task.status = TaskStatus.PROCESSING
-            task.title = artifact.title
-            task.updated_at = _utc_now()
+                prev_status = task.status
+                prev_title = task.title
+                task.status = TaskStatus.PROCESSING
+                task.title = artifact.title
+                task.speed_bytes_per_sec = None
+                task.updated_at = _utc_now()
+                if prev_status != TaskStatus.PROCESSING or prev_title != artifact.title:
+                    processing_payload = self._build_task_update_payload_locked(task)
+
+            if processing_payload is not None:
+                self._publish_event(processing_payload)
 
             size_bytes = artifact.media_path.stat().st_size
             duration_seconds = artifact.duration_seconds
@@ -260,8 +598,12 @@ class DownloadWorker:
                         exc,
                     )
 
-            if cancel_event.is_set():
-                raise DownloadCancelledError("Download cancelled by user.")
+            with self._state_lock:
+                if cancel_event.is_set() or task.status in (
+                    TaskStatus.CANCELLING,
+                    TaskStatus.CANCELLED,
+                ):
+                    raise DownloadCancelledError("Download cancelled by user.")
 
             ext = artifact.media_path.suffix.lower()
             if not ext:
@@ -269,21 +611,22 @@ class DownloadWorker:
 
             file_id = generate_entity_id()
             stored_filename = f"{file_id}{ext}"
-            dest_media_path = ensure_path_within_directory(
+            dest_media_path = self._promote_file_safely(
+                artifact.media_path,
                 self.settings.downloads_dir / stored_filename,
                 self.settings.downloads_dir,
             )
-            shutil.move(str(artifact.media_path), str(dest_media_path))
+            promoted_paths.append(dest_media_path)
 
             dest_thumb_path: Optional[Path] = None
             if artifact.thumbnail_path is not None and artifact.thumbnail_path.is_file():
                 thumb_ext = artifact.thumbnail_path.suffix.lower() or ".jpg"
-                thumb_candidate = ensure_path_within_directory(
+                dest_thumb_path = self._promote_file_safely(
+                    artifact.thumbnail_path,
                     self.settings.thumbnails_dir / f"{file_id}{thumb_ext}",
                     self.settings.thumbnails_dir,
                 )
-                shutil.move(str(artifact.thumbnail_path), str(thumb_candidate))
-                dest_thumb_path = thumb_candidate
+                promoted_paths.append(dest_thumb_path)
 
             display_filename = f"{sanitize_filename(artifact.title)}{ext}"
             now = _utc_now()
@@ -305,26 +648,57 @@ class DownloadWorker:
                 thumbnail_path=dest_thumb_path,
                 created_at=now,
             )
-            self.gallery_service.register_file(media_file)
 
-            task.status = TaskStatus.COMPLETED
-            task.progress = 100.0
-            task.eta_seconds = 0
-            task.file_id = file_id
-            task.updated_at = now
-            task.completed_at = now
+            with self._state_lock:
+                if cancel_event.is_set() or task.status in (
+                    TaskStatus.CANCELLING,
+                    TaskStatus.CANCELLED,
+                ):
+                    raise DownloadCancelledError("Download cancelled by user.")
+
+                self.gallery_service.register_file(media_file)
+                registration_completed = True
+
+                self._active_task_ids.discard(task.id)
+                self._active_count = len(self._active_task_ids)
+                self._last_progress_broadcast.pop(task.id, None)
+
+                task.status = TaskStatus.COMPLETED
+                task.progress = 100.0
+                if task.downloaded_bytes is None:
+                    task.downloaded_bytes = size_bytes
+                if task.total_bytes is None:
+                    task.total_bytes = size_bytes
+                task.speed_bytes_per_sec = None
+                task.eta_seconds = 0
+                task.file_id = file_id
+                task.updated_at = now
+                task.completed_at = now
+                completed_payload = self._build_task_update_payload_locked(task)
+
+            shutil.rmtree(task_temp_dir, ignore_errors=True)
+            self._publish_event(completed_payload)
 
         except DownloadCancelledError:
-            now = _utc_now()
-            task.status = TaskStatus.CANCELLED
-            task.error_message = None
-            task.updated_at = now
-            task.completed_at = now
+            self._finalize_aborted_task(
+                task,
+                cancel_event,
+                promoted_paths,
+                task_temp_dir,
+                registration_completed=registration_completed,
+                force_cancelled=True,
+            )
         except Exception as exc:
-            now = _utc_now()
-            task.status = TaskStatus.FAILED
-            task.error_message = str(exc)
-            task.updated_at = now
-            task.completed_at = now
+            self._finalize_aborted_task(
+                task,
+                cancel_event,
+                promoted_paths,
+                task_temp_dir,
+                registration_completed=registration_completed,
+                force_cancelled=False,
+                error_message=str(exc),
+            )
         finally:
-            shutil.rmtree(task_temp_dir, ignore_errors=True)
+            self._cleanup_task_artifacts(
+                promoted_paths, task_temp_dir, registration_completed=registration_completed
+            )

@@ -4,16 +4,33 @@
     AnalyzeResponse,
     CreateDownloadRequest,
     DownloadTaskResponse,
+    QueueStats,
+    SseConnectionState,
   } from '../types/api';
   import {
     ApiError,
     analyzeUrl,
+    cancelDownload,
     createDownload,
+    getFileDownloadUrl,
     listDownloads,
   } from '../services/api';
+  import { subscribeToDownloads, upsertDownloadTask } from '../services/sse';
+  import {
+    formatEta,
+    formatSpeed,
+    isTaskCancellable,
+  } from '../services/formatters';
   import UrlAnalyzerForm from '../components/UrlAnalyzerForm.svelte';
   import MediaPreviewCard from '../components/MediaPreviewCard.svelte';
   import FormatSelector from '../components/FormatSelector.svelte';
+  import DownloadQueuePanel from '../components/DownloadQueuePanel.svelte';
+
+  interface Props {
+    onQueueStatsChange?: (stats: QueueStats) => void;
+  }
+
+  let { onQueueStatsChange }: Props = $props();
 
   let url = $state('');
   let analyzing = $state(false);
@@ -22,14 +39,26 @@
 
   let submitting = $state(false);
   let submitError = $state<string | null>(null);
-  let queuedTask = $state<DownloadTaskResponse | null>(null);
+  let queuedTaskId = $state<string | null>(null);
+  let lastCreatedTask = $state<DownloadTaskResponse | null>(null);
 
-  let recentTasks = $state<DownloadTaskResponse[]>([]);
+  let tasks = $state<DownloadTaskResponse[]>([]);
+  let queueStats = $state<QueueStats | null>(null);
+  let connectionState = $state<SseConnectionState>('connecting');
   let tasksLoading = $state(false);
   let tasksError = $state<string | null>(null);
+  let sseError = $state<string | null>(null);
+  let cancelError = $state<string | null>(null);
+  let cancellingIds = $state<Set<string>>(new Set());
 
-  const visibleTasks = $derived(recentTasks.slice(0, 10));
+  const queuedTask = $derived(
+    queuedTaskId
+      ? tasks.find((task) => task.id === queuedTaskId) ?? lastCreatedTask
+      : null
+  );
+  const queueError = $derived(tasksError ?? cancelError ?? sseError);
 
+  let hasSseSnapshot = false;
   let analyzeController: AbortController | null = null;
   let submitController: AbortController | null = null;
   let tasksController: AbortController | null = null;
@@ -82,7 +111,8 @@
     analyzing = true;
     analyzeError = null;
     submitError = null;
-    queuedTask = null;
+    queuedTaskId = null;
+    lastCreatedTask = null;
     analysisResult = null;
 
     try {
@@ -118,7 +148,8 @@
     analysisResult = null;
     submitting = false;
     submitError = null;
-    queuedTask = null;
+    queuedTaskId = null;
+    lastCreatedTask = null;
   }
 
   async function handleSubmit(payload: CreateDownloadRequest) {
@@ -137,8 +168,12 @@
       if (submitController !== controller || controller.signal.aborted) {
         return;
       }
-      queuedTask = task;
-      void refreshRecentTasks();
+      lastCreatedTask = task;
+      queuedTaskId = task.id;
+      const existing = tasks.find((entry) => entry.id === task.id);
+      if (!existing) {
+        tasks = upsertDownloadTask(tasks, task);
+      }
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
@@ -154,7 +189,39 @@
     }
   }
 
-  async function refreshRecentTasks() {
+  async function handleCancelTask(taskId: string) {
+    if (cancellingIds.has(taskId)) {
+      return;
+    }
+
+    const nextStarting = new Set(cancellingIds);
+    nextStarting.add(taskId);
+    cancellingIds = nextStarting;
+    cancelError = null;
+
+    try {
+      const updatedTask = await cancelDownload(taskId);
+      const existing = tasks.find((entry) => entry.id === updatedTask.id);
+      if (
+        !existing ||
+        (existing.status !== 'completed' &&
+          existing.status !== 'failed' &&
+          existing.status !== 'cancelled')
+      ) {
+        tasks = upsertDownloadTask(tasks, updatedTask);
+      }
+    } catch (err) {
+      if (!isAbortError(err)) {
+        cancelError = getErrorMessage(err, 'Failed to cancel download task.');
+      }
+    } finally {
+      const nextDone = new Set(cancellingIds);
+      nextDone.delete(taskId);
+      cancellingIds = nextDone;
+    }
+  }
+
+  async function refreshTasks(options: { initialHydration?: boolean } = {}) {
     if (tasksController) {
       tasksController.abort();
       tasksController = null;
@@ -164,13 +231,17 @@
     tasksController = controller;
     tasksLoading = true;
     tasksError = null;
+    cancelError = null;
 
     try {
-      const tasks = await listDownloads(controller.signal);
+      const fetchedTasks = await listDownloads(controller.signal);
       if (tasksController !== controller || controller.signal.aborted) {
         return;
       }
-      recentTasks = tasks;
+      if (options.initialHydration && hasSseSnapshot) {
+        return;
+      }
+      tasks = fetchedTasks;
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
@@ -204,25 +275,83 @@
     }
   }
 
-  function formatTimestamp(isoString: string): string {
-    const date = new Date(isoString);
-    if (Number.isNaN(date.getTime())) {
-      return isoString;
+  function bannerContainerClass(status: DownloadTaskResponse['status']): string {
+    switch (status) {
+      case 'failed':
+        return 'border-rose-500/40 bg-rose-950/30 shadow-rose-950/20';
+      case 'cancelled':
+      case 'cancelling':
+        return 'border-slate-700 bg-slate-900/85 shadow-slate-950/30';
+      case 'downloading':
+      case 'processing':
+        return 'border-sky-500/40 bg-sky-950/30 shadow-sky-950/20';
+      case 'completed':
+      case 'queued':
+      default:
+        return 'border-emerald-500/40 bg-emerald-950/35 shadow-emerald-950/20';
     }
-    return new Intl.DateTimeFormat(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(date);
+  }
+
+  function bannerHeading(status: DownloadTaskResponse['status']): string {
+    switch (status) {
+      case 'downloading':
+        return 'Downloading Media...';
+      case 'processing':
+        return 'Processing Media...';
+      case 'completed':
+        return 'Download Completed';
+      case 'cancelling':
+        return 'Cancelling Download...';
+      case 'cancelled':
+        return 'Download Cancelled';
+      case 'failed':
+        return 'Download Failed';
+      case 'queued':
+      default:
+        return 'Download Queued Successfully';
+    }
+  }
+
+  function clampProgress(progress: number): number {
+    if (!Number.isFinite(progress)) {
+      return 0;
+    }
+    return Math.min(100, Math.max(0, progress));
   }
 
   $effect(() => {
-    untrack(() => {
-      void refreshRecentTasks();
+    const unsubscribe = untrack(() => {
+      void refreshTasks({ initialHydration: true });
+
+      return subscribeToDownloads({
+        onSnapshot: (event) => {
+          hasSseSnapshot = true;
+          tasks = event.tasks;
+          queueStats = event.queue;
+          sseError = null;
+          tasksError = null;
+          onQueueStatsChange?.(event.queue);
+        },
+        onTaskUpdate: (event) => {
+          tasks = upsertDownloadTask(tasks, event.task);
+          queueStats = event.queue;
+          sseError = null;
+          onQueueStatsChange?.(event.queue);
+        },
+        onStateChange: (state) => {
+          connectionState = state;
+          if (state === 'connected') {
+            sseError = null;
+          }
+        },
+        onError: (message) => {
+          sseError = message;
+        },
+      });
     });
 
     return () => {
+      unsubscribe();
       abortInFlightAnalysis();
       if (submitController) {
         submitController.abort();
@@ -243,7 +372,7 @@
         Analyze &amp; Queue Media
       </h2>
       <p class="text-sm text-slate-400">
-        Paste a supported media link to inspect metadata, choose a preset or exact stream, and queue the download on your local server.
+        Paste a supported media link to inspect metadata, choose a preset or exact stream, and monitor live download progress.
       </p>
     </div>
 
@@ -278,28 +407,19 @@
   {/if}
 
   {#if queuedTask}
+    {@const progressPct = clampProgress(queuedTask.progress)}
+    {@const isCancellingCurrent =
+      cancellingIds.has(queuedTask.id) || queuedTask.status === 'cancelling'}
     <section
       role="status"
       aria-live="polite"
-      class="rounded-2xl border border-emerald-500/40 bg-emerald-950/35 p-5 shadow-lg shadow-emerald-950/20"
+      class={`rounded-2xl border p-5 shadow-lg ${bannerContainerClass(queuedTask.status)}`}
     >
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <div class="min-w-0 space-y-2">
+      <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div class="min-w-0 flex-1 space-y-3">
           <div class="flex flex-wrap items-center gap-2.5">
-            <span
-              class="inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-300"
-              aria-hidden="true"
-            >
-              <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
-                <path
-                  fill-rule="evenodd"
-                  d="M16.704 5.29a1 1 0 010 1.414l-7.25 7.25a1 1 0 01-1.414 0l-3.25-3.25a1 1 0 111.414-1.414L8.75 11.836l6.54-6.546a1 1 0 011.414 0z"
-                  clip-rule="evenodd"
-                />
-              </svg>
-            </span>
-            <h3 class="text-base font-semibold text-emerald-200">
-              Download Queued Successfully
+            <h3 class="text-base font-semibold text-slate-100">
+              {bannerHeading(queuedTask.status)}
             </h3>
             <span
               class={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${statusBadgeClass(queuedTask.status)}`}
@@ -314,26 +434,63 @@
             </p>
           {/if}
 
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 tabular-nums">
+              <span>Progress: <strong class="text-slate-100">{Math.round(progressPct)}%</strong></span>
+              <div class="flex items-center gap-3 text-slate-400">
+                <span>Speed: <strong class="text-slate-200">{formatSpeed(queuedTask.speed_bytes_per_sec)}</strong></span>
+                <span>ETA: <strong class="text-slate-200">{formatEta(queuedTask.eta_seconds)}</strong></span>
+              </div>
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Current download progress"
+              aria-valuenow={Math.round(progressPct)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              class="h-2 w-full overflow-hidden rounded-full bg-slate-950/80 ring-1 ring-slate-800"
+            >
+              <div
+                class={`h-full rounded-full transition-[width] duration-300 ${
+                  queuedTask.status === 'failed'
+                    ? 'bg-rose-500'
+                    : queuedTask.status === 'completed'
+                      ? 'bg-emerald-500'
+                      : queuedTask.status === 'cancelled' || queuedTask.status === 'cancelling'
+                        ? 'bg-slate-500'
+                        : 'bg-sky-500'
+                }`}
+                style={`width: ${progressPct}%`}
+              ></div>
+            </div>
+          </div>
+
+          {#if queuedTask.error_message}
+            <p class="text-xs text-rose-300">
+              {queuedTask.error_message}
+            </p>
+          {/if}
+
           <dl class="grid grid-cols-1 gap-2 pt-1 text-xs sm:grid-cols-2 lg:grid-cols-5">
-            <div class="rounded-lg border border-emerald-500/20 bg-slate-950/50 px-3 py-2">
+            <div class="rounded-lg border border-slate-700/60 bg-slate-950/55 px-3 py-2">
               <dt class="text-slate-400">Task ID</dt>
               <dd class="mt-0.5 truncate font-mono text-slate-100" title={queuedTask.id}>
                 {queuedTask.id}
               </dd>
             </div>
-            <div class="rounded-lg border border-emerald-500/20 bg-slate-950/50 px-3 py-2">
+            <div class="rounded-lg border border-slate-700/60 bg-slate-950/55 px-3 py-2">
               <dt class="text-slate-400">Status</dt>
-              <dd class="mt-0.5 font-medium capitalize text-emerald-300">
+              <dd class="mt-0.5 font-medium capitalize text-slate-100">
                 {queuedTask.status}
               </dd>
             </div>
-            <div class="rounded-lg border border-emerald-500/20 bg-slate-950/50 px-3 py-2">
+            <div class="rounded-lg border border-slate-700/60 bg-slate-950/55 px-3 py-2">
               <dt class="text-slate-400">Media Type</dt>
               <dd class="mt-0.5 font-medium capitalize text-slate-100">
                 {queuedTask.media_type}
               </dd>
             </div>
-            <div class="rounded-lg border border-emerald-500/20 bg-slate-950/50 px-3 py-2">
+            <div class="rounded-lg border border-slate-700/60 bg-slate-950/55 px-3 py-2">
               <dt class="text-slate-400">Quality / Format</dt>
               <dd class="mt-0.5 truncate font-medium text-slate-100">
                 {queuedTask.format_id
@@ -341,7 +498,7 @@
                   : queuedTask.quality}
               </dd>
             </div>
-            <div class="rounded-lg border border-emerald-500/20 bg-slate-950/50 px-3 py-2">
+            <div class="rounded-lg border border-slate-700/60 bg-slate-950/55 px-3 py-2">
               <dt class="text-slate-400">Container</dt>
               <dd class="mt-0.5 font-medium uppercase text-slate-100">
                 {queuedTask.container ?? 'Auto'}
@@ -350,13 +507,45 @@
           </dl>
         </div>
 
-        <button
-          type="button"
-          onclick={handleReset}
-          class="inline-flex shrink-0 items-center justify-center rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-sm font-medium text-emerald-200 transition hover:bg-emerald-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
-        >
-          Reset / New URL
-        </button>
+        <div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:flex-col lg:items-stretch">
+          {#if queuedTask.status === 'completed' && queuedTask.file_id}
+            <a
+              href={getFileDownloadUrl(queuedTask.file_id)}
+              download
+              class="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-sm shadow-emerald-500/20 transition hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+            >
+              Download file
+            </a>
+          {/if}
+
+          {#if isTaskCancellable(queuedTask.status) || queuedTask.status === 'cancelling'}
+            <button
+              type="button"
+              onclick={() => void handleCancelTask(queuedTask.id)}
+              disabled={isCancellingCurrent}
+              aria-label={`Cancel download ${queuedTask.title || queuedTask.id}`}
+              class="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-sm font-medium text-rose-200 transition hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {#if isCancellingCurrent}
+                <span
+                  class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-rose-300 border-t-transparent"
+                  aria-hidden="true"
+                ></span>
+                <span>Cancelling...</span>
+              {:else}
+                <span>Cancel</span>
+              {/if}
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            onclick={handleReset}
+            class="inline-flex items-center justify-center rounded-xl border border-slate-600/70 bg-slate-800/80 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+          >
+            Reset / New URL
+          </button>
+        </div>
       </div>
     </section>
   {/if}
@@ -380,119 +569,15 @@
     </section>
   {/if}
 
-  <!-- TODO(Phase 3): Subscribe to SSE stream for live download progress, speed/ETA updates, and cancel controls. -->
-  <section
-    aria-labelledby="recent-tasks-heading"
-    class="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl shadow-slate-950/50 sm:p-6"
-  >
-    <div class="flex flex-col gap-3 border-b border-slate-800 pb-4 sm:flex-row sm:items-center sm:justify-between">
-      <div class="space-y-1">
-        <div class="flex items-center gap-2.5">
-          <h3 id="recent-tasks-heading" class="text-base font-semibold text-slate-100">
-            Recent Queued Tasks
-          </h3>
-          <span class="rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-300">
-            {recentTasks.length}
-          </span>
-        </div>
-        <p class="text-xs text-slate-400">
-          Queue snapshot from the server. Live SSE progress streaming and task cancellation will be added in Phase 3.
-        </p>
-      </div>
-
-      <button
-        type="button"
-        onclick={() => void refreshRecentTasks()}
-        disabled={tasksLoading}
-        aria-label="Refresh recent queued tasks"
-        class="inline-flex shrink-0 items-center justify-center gap-2 self-start rounded-xl border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto"
-      >
-        <svg
-          class={`h-3.5 w-3.5 ${tasksLoading ? 'animate-spin text-sky-400' : 'text-slate-400'}`}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          aria-hidden="true"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-          />
-        </svg>
-        {tasksLoading ? 'Refreshing...' : 'Refresh'}
-      </button>
-    </div>
-
-    {#if tasksError}
-      <div
-        role="alert"
-        class="mt-4 rounded-xl border border-rose-500/40 bg-rose-950/35 px-4 py-3 text-sm text-rose-200"
-      >
-        {tasksError}
-      </div>
-    {/if}
-
-    {#if tasksLoading && recentTasks.length === 0}
-      <div class="py-8 text-center text-sm text-slate-400">
-        Loading recent queued tasks...
-      </div>
-    {:else if recentTasks.length === 0 && !tasksError}
-      <div class="mt-4 rounded-xl border border-dashed border-slate-800 bg-slate-950/40 px-4 py-8 text-center">
-        <p class="text-sm font-medium text-slate-300">No download tasks queued yet.</p>
-        <p class="mt-1 text-xs text-slate-500">
-          Analyze a URL above and click Queue Download to add a task.
-        </p>
-      </div>
-    {:else if visibleTasks.length > 0}
-      <ul class="mt-4 divide-y divide-slate-800/80">
-        {#each visibleTasks as task (task.id)}
-          <li class="py-3.5 first:pt-1 last:pb-1">
-            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <div class="min-w-0 space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span
-                    class={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${statusBadgeClass(task.status)}`}
-                  >
-                    {task.status}
-                  </span>
-                  <p class="truncate text-sm font-medium text-slate-100">
-                    {task.title || task.url}
-                  </p>
-                </div>
-                {#if task.title}
-                  <p class="truncate text-xs text-slate-500">{task.url}</p>
-                {/if}
-                {#if task.error_message}
-                  <p class="text-xs text-rose-300">{task.error_message}</p>
-                {/if}
-              </div>
-
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 sm:shrink-0 sm:justify-end">
-                <span class="rounded bg-slate-800/80 px-2 py-0.5 font-mono text-slate-300" title={task.id}>
-                  {task.id.slice(0, 8)}
-                </span>
-                <span class="capitalize">{task.media_type}</span>
-                <span>
-                  {task.format_id ? `${task.format_id} (${task.quality})` : task.quality}
-                </span>
-                <span class="uppercase">{task.container ?? 'auto'}</span>
-                <span class="tabular-nums text-slate-300">
-                  {Math.round(task.progress)}%
-                </span>
-                <span class="text-slate-500">{formatTimestamp(task.created_at)}</span>
-              </div>
-            </div>
-          </li>
-        {/each}
-      </ul>
-
-      {#if recentTasks.length > visibleTasks.length}
-        <p class="mt-3 border-t border-slate-800/80 pt-3 text-xs text-slate-500">
-          Showing {visibleTasks.length} most recent tasks out of {recentTasks.length}.
-        </p>
-      {/if}
-    {/if}
-  </section>
+  <DownloadQueuePanel
+    {tasks}
+    {queueStats}
+    {connectionState}
+    loading={tasksLoading}
+    error={queueError}
+    {cancellingIds}
+    onCancel={handleCancelTask}
+    onRefresh={() => void refreshTasks()}
+    getDownloadUrl={getFileDownloadUrl}
+  />
 </div>

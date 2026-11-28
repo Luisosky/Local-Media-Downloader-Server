@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     min_free_disk_mb: int = Field(default=1024, ge=0)
     analyze_timeout_seconds: int = Field(default=30, ge=5, le=300)
     download_timeout_seconds: int = Field(default=3600, ge=30, le=86400)
+    sse_heartbeat_seconds: float = Field(default=15.0, ge=0.1, le=300.0)
+    sse_progress_interval_seconds: float = Field(default=0.2, ge=0.0, le=5.0)
 
     ffmpeg_location: Optional[str] = None
     allow_private_urls: bool = False

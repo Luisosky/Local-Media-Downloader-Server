@@ -240,3 +240,49 @@ export function listDownloads(
     signal,
   });
 }
+
+/**
+ * Retrieve details for a single download task by ID.
+ */
+export function getDownload(
+  downloadId: string,
+  signal?: AbortSignal,
+): Promise<DownloadTaskResponse> {
+  return requestJson<DownloadTaskResponse>(
+    `/api/downloads/${encodeURIComponent(downloadId)}`,
+    {
+      method: 'GET',
+      signal,
+    },
+  );
+}
+
+/**
+ * Request cancellation of a queued or active download task.
+ */
+export function cancelDownload(
+  downloadId: string,
+  signal?: AbortSignal,
+): Promise<DownloadTaskResponse> {
+  return requestJson<DownloadTaskResponse>(
+    `/api/downloads/${encodeURIComponent(downloadId)}/cancel`,
+    {
+      method: 'POST',
+      signal,
+    },
+  );
+}
+
+/**
+ * Build the SSE event stream URL for live download queue updates.
+ */
+export function getDownloadsEventsUrl(): string {
+  return buildUrl('/api/downloads/events');
+}
+
+/**
+ * Build the direct browser download URL for a completed media file.
+ */
+export function getFileDownloadUrl(fileId: string): string {
+  return buildUrl(`/api/files/${encodeURIComponent(fileId)}/download`);
+}

@@ -50,6 +50,8 @@ class DownloadTask:
     embed_metadata: bool = True
     download_thumbnail: bool = True
     progress: float = 0.0
+    downloaded_bytes: Optional[int] = None
+    total_bytes: Optional[int] = None
     speed_bytes_per_sec: Optional[float] = None
     eta_seconds: Optional[int] = None
     file_id: Optional[str] = None

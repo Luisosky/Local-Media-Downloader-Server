@@ -27,7 +27,9 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 * `POST /api/analyze` — Analiza una URL y retorna metadatos y formatos.
 * `POST /api/downloads` — Registra y encola una tarea de descarga.
 * `GET /api/downloads` — Lista tareas y estados actuales.
+* `GET /api/downloads/events` — Transmite vía **SSE** el snapshot inicial (`snapshot`) y actualizaciones en tiempo real (`task_update`) de toda la cola.
 * `GET /api/downloads/{id}` — Consulta el detalle de una tarea.
+* `GET /api/downloads/{id}/events` — Transmite vía **SSE** los eventos `task_update` de una tarea específica hasta alcanzar un estado terminal.
 * `POST /api/downloads/{id}/cancel` — Cancela una tarea activa o en cola.
 * `GET /api/files` — Lista archivos descargados y metadatos.
 * `GET /api/files/{id}/download` — Entrega el archivo final.
@@ -48,6 +50,7 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │   ├── tests/
 │   │   ├── test_media_service.py
 │   │   ├── test_security.py
+│   │   ├── test_sse_and_storage.py
 │   │   └── test_worker_and_api.py
 │   └── app/
 │       ├── __init__.py
@@ -86,6 +89,7 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       ├── main.ts
 │       ├── vite-env.d.ts
 │       ├── components/
+│       │   ├── DownloadQueuePanel.svelte
 │       │   ├── FormatSelector.svelte
 │       │   ├── MediaPreviewCard.svelte
 │       │   ├── ServerStatusBadge.svelte
@@ -96,7 +100,9 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       │   ├── api.ts
 │       │   ├── api.test.ts
 │       │   ├── formatters.ts
-│       │   └── formatters.test.ts
+│       │   ├── formatters.test.ts
+│       │   ├── sse.ts
+│       │   └── sse.test.ts
 │       └── types/
 │           └── api.ts
 └── storage/
@@ -126,7 +132,7 @@ cd backend
 
 > Requiere `FFmpeg` / `FFprobe` disponibles en `PATH` (o configurar `FFMPEG_LOCATION`) y dependencias instaladas en `backend/.venv` desde `requirements.txt`.
 
-### Frontend local con Svelte 5 y Vite (Fase 2)
+### Frontend local con Svelte 5 y Vite (Fases 2 y 3)
 
 ```powershell
 cd frontend
@@ -136,6 +142,12 @@ npm run dev
 
 * Con el backend activo en el puerto `8000`, Vite sirve la interfaz en `http://localhost:5173` (`host: true`) y redirige `/api` y `/health` al backend (`VITE_PROXY_TARGET`, por defecto `http://127.0.0.1:8000`).
 * Para probar la aplicación desde otro dispositivo en la misma red local, abre `http://<IP_LOCAL>:5173` en su navegador (permite el puerto TCP `5173` en el perfil de red privada del firewall).
+
+### Capacidades en tiempo real y almacenamiento (Fase 3)
+
+* **Progreso en tiempo real vía SSE:** La cola se suscribe a `GET /api/downloads/events` para recibir el snapshot inicial y eventos `task_update` con porcentaje, bytes descargados/totales, velocidad y ETA sin recargar la página (también funciona desde la LAN a través del proxy de Vite).
+* **Cancelación en cola o en ejecución:** Las tareas en estado `queued`, `downloading` o `processing` pueden cancelarse en vivo mediante `POST /api/downloads/{id}/cancel`, deteniendo el proceso de descarga/postprocesado y limpiando su carpeta temporal.
+* **Aislamiento temporal/final y limpieza al inicio:** Las descargas activas operan de forma aislada dentro de `storage/temporary/<task_id>/` y promueven atómicamente el archivo y la miniatura a `storage/downloads/` y `storage/thumbnails/` solo al completarse; al arrancar, el worker elimina restos huérfanos en `storage/temporary/` conservando `.gitkeep`.
 
 ### Opción B: Docker Compose
 

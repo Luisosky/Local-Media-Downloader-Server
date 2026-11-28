@@ -8,8 +8,12 @@ import type {
 import {
   ApiError,
   analyzeUrl,
+  cancelDownload,
   createDownload,
   getApiBaseUrl,
+  getDownload,
+  getDownloadsEventsUrl,
+  getFileDownloadUrl,
   getHealth,
   listDownloads,
   resolveApiBaseUrl,
@@ -355,5 +359,107 @@ describe('API client requests', () => {
     fetchMock.mockRejectedValueOnce(abortErr);
 
     await expect(analyzeUrl('https://example.com/v')).rejects.toBe(abortErr);
+  });
+
+  it('getDownload requests GET /api/downloads/{id} with encoded ID', async () => {
+    const task: DownloadTaskResponse = {
+      id: '0123456789abcdef0123456789abcdef',
+      url: 'https://example.com/watch?v=123',
+      media_type: 'video',
+      status: 'downloading',
+      title: 'Sample Video',
+      format_id: '137',
+      quality: '1080p',
+      container: 'mp4',
+      audio_bitrate: '192',
+      embed_metadata: true,
+      download_thumbnail: true,
+      progress: 42.5,
+      downloaded_bytes: 1024,
+      total_bytes: 2048,
+      speed_bytes_per_sec: 512,
+      eta_seconds: 2,
+      file_id: null,
+      error_message: null,
+      created_at: '2026-11-28T00:00:00Z',
+      updated_at: '2026-11-28T00:00:01Z',
+      completed_at: null,
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(task), { status: 200 }),
+    );
+
+    const controller = new AbortController();
+    const result = await getDownload(
+      '0123456789abcdef0123456789abcdef',
+      controller.signal,
+    );
+
+    expect(result).toEqual(task);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/downloads/0123456789abcdef0123456789abcdef',
+      {
+        method: 'GET',
+        signal: controller.signal,
+      },
+    );
+  });
+
+  it('cancelDownload posts to /api/downloads/{id}/cancel', async () => {
+    const cancelledTask: DownloadTaskResponse = {
+      id: '0123456789abcdef0123456789abcdef',
+      url: 'https://example.com/watch?v=123',
+      media_type: 'video',
+      status: 'cancelling',
+      title: 'Sample Video',
+      format_id: null,
+      quality: 'best',
+      container: 'mp4',
+      audio_bitrate: '192',
+      embed_metadata: true,
+      download_thumbnail: true,
+      progress: 10,
+      speed_bytes_per_sec: null,
+      eta_seconds: null,
+      file_id: null,
+      error_message: null,
+      created_at: '2026-11-28T00:00:00Z',
+      updated_at: '2026-11-28T00:00:02Z',
+      completed_at: null,
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(cancelledTask), { status: 200 }),
+    );
+
+    const controller = new AbortController();
+    const result = await cancelDownload(
+      '0123456789abcdef0123456789abcdef',
+      controller.signal,
+    );
+
+    expect(result).toEqual(cancelledTask);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/downloads/0123456789abcdef0123456789abcdef/cancel',
+      {
+        method: 'POST',
+        signal: controller.signal,
+      },
+    );
+  });
+
+  it('builds SSE events URL and encoded file download URL respecting API base URL', () => {
+    vi.stubEnv('VITE_API_BASE_URL', '');
+    expect(getDownloadsEventsUrl()).toBe('/api/downloads/events');
+    expect(getFileDownloadUrl('file 123/abc')).toBe(
+      '/api/files/file%20123%2Fabc/download',
+    );
+
+    vi.stubEnv('VITE_API_BASE_URL', 'http://192.168.1.50:8000/');
+    expect(getDownloadsEventsUrl()).toBe(
+      'http://192.168.1.50:8000/api/downloads/events',
+    );
+    expect(getFileDownloadUrl('abcdef1234567890')).toBe(
+      'http://192.168.1.50:8000/api/files/abcdef1234567890/download',
+    );
   });
 });

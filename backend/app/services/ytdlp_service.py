@@ -36,6 +36,8 @@ class DownloadProgress:
     speed_bytes_per_sec: Optional[float]
     eta_seconds: Optional[int]
     status: str
+    downloaded_bytes: Optional[int] = None
+    total_bytes: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -312,17 +314,43 @@ class YtDlpService:
                 return
 
             hook_status = str(status_dict.get("status") or "downloading")
-            downloaded = status_dict.get("downloaded_bytes") or 0
-            total = (
-                status_dict.get("total_bytes")
-                or status_dict.get("total_bytes_estimate")
-                or 0
+            raw_downloaded = status_dict.get("downloaded_bytes")
+            downloaded_bytes = (
+                int(raw_downloaded)
+                if isinstance(raw_downloaded, (int, float))
+                and not isinstance(raw_downloaded, bool)
+                else None
             )
+
+            raw_total = status_dict.get("total_bytes")
+            if not (
+                isinstance(raw_total, (int, float))
+                and not isinstance(raw_total, bool)
+                and raw_total > 0
+            ):
+                raw_total = status_dict.get("total_bytes_estimate")
+            total_bytes = (
+                int(raw_total)
+                if isinstance(raw_total, (int, float))
+                and not isinstance(raw_total, bool)
+                and raw_total > 0
+                else None
+            )
+            if (
+                hook_status == "finished"
+                and total_bytes is None
+                and downloaded_bytes is not None
+                and downloaded_bytes > 0
+            ):
+                total_bytes = downloaded_bytes
+
             progress_pct = 0.0
             if hook_status == "finished":
                 progress_pct = 100.0
-            elif isinstance(total, (int, float)) and total > 0:
-                progress_pct = min(100.0, max(0.0, (float(downloaded) / float(total)) * 100.0))
+            elif downloaded_bytes is not None and total_bytes is not None and total_bytes > 0:
+                progress_pct = min(
+                    100.0, max(0.0, (float(downloaded_bytes) / float(total_bytes)) * 100.0)
+                )
 
             speed = status_dict.get("speed")
             eta = status_dict.get("eta")
@@ -330,14 +358,41 @@ class YtDlpService:
                 DownloadProgress(
                     progress=round(progress_pct, 2),
                     speed_bytes_per_sec=(
-                        float(speed) if isinstance(speed, (int, float)) else None
+                        float(speed)
+                        if isinstance(speed, (int, float)) and not isinstance(speed, bool)
+                        else None
                     ),
-                    eta_seconds=int(eta) if isinstance(eta, (int, float)) else None,
+                    eta_seconds=(
+                        int(eta)
+                        if isinstance(eta, (int, float)) and not isinstance(eta, bool)
+                        else None
+                    ),
                     status=hook_status,
+                    downloaded_bytes=downloaded_bytes,
+                    total_bytes=total_bytes,
                 )
             )
 
+        def _postprocessor_hook(status_dict: dict[str, Any]) -> None:
+            if cancel_event.is_set():
+                raise DownloadCancelledError("Download cancelled by user.")
+
+            if on_progress is None:
+                return
+
+            pp_status = str(status_dict.get("status") or "")
+            if pp_status in ("started", "processing"):
+                on_progress(
+                    DownloadProgress(
+                        progress=100.0,
+                        speed_bytes_per_sec=None,
+                        eta_seconds=None,
+                        status="processing",
+                    )
+                )
+
         ydl_opts["progress_hooks"] = [_progress_hook]
+        ydl_opts["postprocessor_hooks"] = [_postprocessor_hook]
 
         def _run_download() -> Any:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -351,6 +406,8 @@ class YtDlpService:
         except DownloadCancelledError:
             raise
         except asyncio.TimeoutError as exc:
+            if cancel_event.is_set():
+                raise DownloadCancelledError("Download cancelled by user.") from exc
             raise YtDlpTimeoutError("Download timed out.") from exc
         except DownloadError as exc:
             if cancel_event.is_set():

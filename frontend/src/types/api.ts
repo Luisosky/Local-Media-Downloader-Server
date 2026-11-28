@@ -27,6 +27,12 @@ export type TaskStatus =
   | 'cancelling'
   | 'cancelled';
 
+export type SseConnectionState =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected';
+
 export interface FormatOption {
   format_id: string;
   ext: string | null;
@@ -67,6 +73,7 @@ export interface CreateDownloadRequest {
   audio_bitrate: AudioBitrate;
   embed_metadata: boolean;
   download_thumbnail: boolean;
+  title?: string | null;
 }
 
 export interface DownloadTaskResponse {
@@ -82,6 +89,8 @@ export interface DownloadTaskResponse {
   embed_metadata: boolean;
   download_thumbnail: boolean;
   progress: number;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
   speed_bytes_per_sec: number | null;
   eta_seconds: number | null;
   file_id: string | null;
@@ -91,13 +100,25 @@ export interface DownloadTaskResponse {
   completed_at: string | null;
 }
 
+export interface QueueStats {
+  max_concurrent_downloads: number;
+  active: number;
+  queued: number;
+}
+
 export interface HealthResponse {
   status: string;
   app: string;
   capabilities: Record<string, boolean>;
-  queue: {
-    max_concurrent_downloads: number;
-    active: number;
-    queued: number;
-  };
+  queue: QueueStats;
+}
+
+export interface DownloadSnapshotEvent {
+  tasks: DownloadTaskResponse[];
+  queue: QueueStats;
+}
+
+export interface DownloadTaskUpdateEvent {
+  task: DownloadTaskResponse;
+  queue: QueueStats;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { FormatOption } from '../types/api';
+import type { FormatOption, TaskStatus } from '../types/api';
 import {
   AUDIO_BITRATES,
   AUDIO_CONTAINERS,
@@ -10,7 +10,11 @@ import {
   formatBitrate,
   formatBytes,
   formatDuration,
+  formatEta,
+  formatSpeed,
   getFormatSize,
+  isTaskCancellable,
+  isTaskTerminal,
   isValidHttpUrl,
 } from './formatters';
 
@@ -304,5 +308,72 @@ describe('isValidHttpUrl', () => {
     expect(isValidHttpUrl('https://.')).toBe(false);
     expect(isValidHttpUrl('https://a..b')).toBe(false);
     expect(isValidHttpUrl('https://example.com/has space')).toBe(false);
+  });
+});
+
+describe('formatSpeed', () => {
+  it('handles missing or invalid speeds', () => {
+    expect(formatSpeed(null)).toBe('--');
+    expect(formatSpeed(undefined)).toBe('--');
+    expect(formatSpeed(-100)).toBe('--');
+    expect(formatSpeed(Number.NaN)).toBe('--');
+    expect(formatSpeed(Number.POSITIVE_INFINITY)).toBe('--');
+  });
+
+  it('formats speeds in B/s, KB/s, and MB/s', () => {
+    expect(formatSpeed(0)).toBe('0 B/s');
+    expect(formatSpeed(512 * 1024)).toBe('512 KB/s');
+    expect(formatSpeed(Math.round(4.2 * 1024 * 1024))).toBe('4.2 MB/s');
+  });
+});
+
+describe('formatEta', () => {
+  it('handles missing or invalid ETA values', () => {
+    expect(formatEta(null)).toBe('--');
+    expect(formatEta(undefined)).toBe('--');
+    expect(formatEta(-5)).toBe('--');
+    expect(formatEta(Number.NaN)).toBe('--');
+  });
+
+  it('formats seconds, minutes/seconds, and hours/minutes', () => {
+    expect(formatEta(0)).toBe('0s');
+    expect(formatEta(12)).toBe('12s');
+    expect(formatEta(135)).toBe('2m 15s');
+    expect(formatEta(125)).toBe('2m 05s');
+    expect(formatEta(3840)).toBe('1h 04m');
+  });
+});
+
+describe('task status predicates', () => {
+  it('identifies cancellable task statuses accurately', () => {
+    const expected: Record<TaskStatus, boolean> = {
+      queued: true,
+      downloading: true,
+      processing: true,
+      completed: false,
+      failed: false,
+      cancelling: false,
+      cancelled: false,
+    };
+
+    for (const [status, result] of Object.entries(expected)) {
+      expect(isTaskCancellable(status as TaskStatus)).toBe(result);
+    }
+  });
+
+  it('identifies terminal task statuses accurately', () => {
+    const expected: Record<TaskStatus, boolean> = {
+      queued: false,
+      downloading: false,
+      processing: false,
+      completed: true,
+      failed: true,
+      cancelling: false,
+      cancelled: true,
+    };
+
+    for (const [status, result] of Object.entries(expected)) {
+      expect(isTaskTerminal(status as TaskStatus)).toBe(result);
+    }
   });
 });

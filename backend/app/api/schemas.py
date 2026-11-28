@@ -57,6 +57,7 @@ class CreateDownloadRequest(BaseModel):
     """Payload to enqueue a validated download task."""
 
     url: str = Field(..., min_length=1)
+    title: Optional[str] = Field(default=None, max_length=300)
     media_type: MediaType = MediaType.VIDEO
     format_id: Optional[str] = None
     quality: Literal[
@@ -95,6 +96,8 @@ class DownloadTaskResponse(BaseModel):
     embed_metadata: bool
     download_thumbnail: bool
     progress: float
+    downloaded_bytes: Optional[int] = None
+    total_bytes: Optional[int] = None
     speed_bytes_per_sec: Optional[float] = None
     eta_seconds: Optional[int] = None
     file_id: Optional[str] = None
@@ -119,6 +122,8 @@ class DownloadTaskResponse(BaseModel):
             embed_metadata=task.embed_metadata,
             download_thumbnail=task.download_thumbnail,
             progress=task.progress,
+            downloaded_bytes=task.downloaded_bytes,
+            total_bytes=task.total_bytes,
             speed_bytes_per_sec=task.speed_bytes_per_sec,
             eta_seconds=task.eta_seconds,
             file_id=task.file_id,
