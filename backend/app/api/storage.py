@@ -41,11 +41,12 @@ async def run_storage_cleanup(
 
     result = await asyncio.to_thread(
         storage_service.cleanup_storage,
-        active_task_ids=worker.get_active_task_ids(),
+        get_active_task_ids=worker.get_active_task_ids,
         clean_temporary=options.clean_temporary,
         clean_orphans=options.clean_orphans,
         prune_missing_records=options.prune_missing_records,
         min_age_seconds=0.0,
+        is_startup_cleanup=False,
         on_file_refs_cleared=worker.clear_file_references,
     )
     stats = await asyncio.to_thread(

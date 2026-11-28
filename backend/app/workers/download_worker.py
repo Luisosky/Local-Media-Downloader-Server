@@ -1,7 +1,7 @@
 """Bounded-concurrency asynchronous download queue and worker pool."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import logging
@@ -193,14 +193,14 @@ class DownloadWorker:
                 break
 
             try:
-                active_ids = self.get_active_task_ids()
                 result = await asyncio.to_thread(
                     self.storage_service.cleanup_storage,
-                    active_task_ids=active_ids,
+                    get_active_task_ids=self.get_active_task_ids,
                     clean_temporary=True,
                     clean_orphans=False,
                     prune_missing_records=False,
                     min_age_seconds=float(self.settings.temp_file_max_age_seconds),
+                    is_startup_cleanup=False,
                 )
                 if result["removed_temp_items"] > 0:
                     logger.info(
@@ -220,6 +220,7 @@ class DownloadWorker:
                 clean_orphans=False,
                 prune_missing_records=False,
                 min_age_seconds=0.0,
+                is_startup_cleanup=True,
             )
             return
 
@@ -571,13 +572,14 @@ class DownloadWorker:
                 "data": self._build_snapshot_data_locked(),
             }
 
-        if file_id_to_delete is not None:
-            try:
-                _, freed_bytes, _ = self.gallery_service.delete_file(file_id_to_delete)
-            except FileNotFoundError:
-                pass
-
-        self._publish_event(snapshot_payload)
+        try:
+            if file_id_to_delete is not None:
+                try:
+                    _, freed_bytes, _ = self.gallery_service.delete_file(file_id_to_delete)
+                except FileNotFoundError:
+                    pass
+        finally:
+            self._publish_event(snapshot_payload)
         return True, freed_bytes
 
     def clear_history(self, *, status: Optional[TaskStatus] = None) -> int:
@@ -620,18 +622,25 @@ class DownloadWorker:
         if not task_ids:
             return
 
-        payloads: list[dict[str, Any]] = []
+        updated_any = False
         now = _utc_now()
+        snapshot_payload: Optional[dict[str, Any]] = None
         with self._state_lock:
             for tid in task_ids:
                 task = self._tasks.get(tid)
                 if task is not None and task.file_id is not None:
                     task.file_id = None
                     task.updated_at = now
-                    payloads.append(self._build_task_update_payload_locked(task))
+                    updated_any = True
+            if updated_any:
+                snapshot_payload = {
+                    "event": "snapshot",
+                    "task_id": None,
+                    "data": self._build_snapshot_data_locked(),
+                }
 
-        for payload in payloads:
-            self._publish_event(payload)
+        if snapshot_payload is not None:
+            self._publish_event(snapshot_payload)
 
     def get_queue_stats(self) -> dict[str, int]:
         """Return live concurrency and queue depth metrics."""
@@ -776,6 +785,8 @@ class DownloadWorker:
             self._publish_event(downloading_payload)
 
             def _on_progress(progress: DownloadProgress) -> None:
+                if not self._running:
+                    return
                 payload_to_send: Optional[dict[str, Any]] = None
                 with self._state_lock:
                     if task.status in (
@@ -880,7 +891,7 @@ class DownloadWorker:
                         exc,
                     )
 
-            # Post-download size and quota guards before promoting to downloads/
+            # Post-download size guard before acquiring promotion lock
             if self.settings.max_filesize_mb > 0:
                 max_file_bytes = self.settings.max_filesize_mb * 1024 * 1024
                 if size_bytes > max_file_bytes:
@@ -889,96 +900,106 @@ class DownloadWorker:
                         f"Downloaded file ({size_mb} MB) exceeds the {self.settings.max_filesize_mb} MB per-file limit."
                     )
 
-            if self.storage_service is not None:
-                thumb_size = (
-                    artifact.thumbnail_path.stat().st_size
-                    if artifact.thumbnail_path is not None
-                    and artifact.thumbnail_path.is_file()
-                    else 0
-                )
-                self.storage_service.check_storage_quota(
-                    additional_bytes=size_bytes + thumb_size,
-                    include_temporary=False,
-                )
-
-            with self._state_lock:
-                if cancel_event.is_set() or task.status in (
-                    TaskStatus.CANCELLING,
-                    TaskStatus.CANCELLED,
-                ):
-                    raise DownloadCancelledError("Download cancelled by user.")
-
             ext = artifact.media_path.suffix.lower()
             if not ext:
                 ext = ".mp3" if task.media_type == MediaType.AUDIO else ".mp4"
 
             file_id = generate_entity_id()
             stored_filename = f"{file_id}{ext}"
-            dest_media_path = self._promote_file_safely(
-                artifact.media_path,
-                self.settings.downloads_dir / stored_filename,
-                self.settings.downloads_dir,
-            )
-            promoted_paths.append(dest_media_path)
-
-            dest_thumb_path: Optional[Path] = None
-            if artifact.thumbnail_path is not None and artifact.thumbnail_path.is_file():
-                thumb_ext = artifact.thumbnail_path.suffix.lower() or ".jpg"
-                dest_thumb_path = self._promote_file_safely(
-                    artifact.thumbnail_path,
-                    self.settings.thumbnails_dir / f"{file_id}{thumb_ext}",
-                    self.settings.thumbnails_dir,
-                )
-                promoted_paths.append(dest_thumb_path)
-
             display_filename = f"{sanitize_filename(artifact.title)}{ext}"
-            now = _utc_now()
-            media_file = MediaFile(
-                id=file_id,
-                task_id=task.id,
-                title=artifact.title,
-                filename=display_filename,
-                stored_filename=stored_filename,
-                file_path=dest_media_path,
-                media_type=task.media_type,
-                extension=ext.lstrip("."),
-                size_bytes=size_bytes,
-                duration_seconds=duration_seconds,
-                video_codec=video_codec,
-                audio_codec=audio_codec,
-                width=width,
-                height=height,
-                thumbnail_path=dest_thumb_path,
-                created_at=now,
+            thumb_size = (
+                artifact.thumbnail_path.stat().st_size
+                if artifact.thumbnail_path is not None
+                and artifact.thumbnail_path.is_file()
+                else 0
             )
 
-            with self._state_lock:
-                if cancel_event.is_set() or task.status in (
-                    TaskStatus.CANCELLING,
-                    TaskStatus.CANCELLED,
-                ):
-                    raise DownloadCancelledError("Download cancelled by user.")
+            # Hold StorageService.promotion_lock() across post-download quota check,
+            # atomic file promotion, and SQLite registration so concurrent promotions
+            # cannot bypass max_storage_mb and orphan cleanup cannot race promotion.
+            promo_guard = (
+                self.storage_service.promotion_lock()
+                if self.storage_service is not None
+                else nullcontext()
+            )
+            with promo_guard:
+                if self.storage_service is not None:
+                    self.storage_service.check_storage_quota(
+                        additional_bytes=size_bytes + thumb_size,
+                        include_temporary=False,
+                    )
 
-                self.gallery_service.register_file(media_file)
-                registration_completed = True
+                with self._state_lock:
+                    if cancel_event.is_set() or task.status in (
+                        TaskStatus.CANCELLING,
+                        TaskStatus.CANCELLED,
+                    ):
+                        raise DownloadCancelledError("Download cancelled by user.")
 
-                self._active_task_ids.discard(task.id)
-                self._active_count = len(self._active_task_ids)
-                self._last_progress_broadcast.pop(task.id, None)
+                dest_media_path = self._promote_file_safely(
+                    artifact.media_path,
+                    self.settings.downloads_dir / stored_filename,
+                    self.settings.downloads_dir,
+                )
+                promoted_paths.append(dest_media_path)
 
-                task.status = TaskStatus.COMPLETED
-                task.progress = 100.0
-                if task.downloaded_bytes is None:
-                    task.downloaded_bytes = size_bytes
-                if task.total_bytes is None:
-                    task.total_bytes = size_bytes
-                task.speed_bytes_per_sec = None
-                task.eta_seconds = 0
-                task.file_id = file_id
-                task.updated_at = now
-                task.completed_at = now
-                self._persist_task(task)
-                completed_payload = self._build_task_update_payload_locked(task)
+                dest_thumb_path: Optional[Path] = None
+                if artifact.thumbnail_path is not None and artifact.thumbnail_path.is_file():
+                    thumb_ext = artifact.thumbnail_path.suffix.lower() or ".jpg"
+                    dest_thumb_path = self._promote_file_safely(
+                        artifact.thumbnail_path,
+                        self.settings.thumbnails_dir / f"{file_id}{thumb_ext}",
+                        self.settings.thumbnails_dir,
+                    )
+                    promoted_paths.append(dest_thumb_path)
+
+                now = _utc_now()
+                media_file = MediaFile(
+                    id=file_id,
+                    task_id=task.id,
+                    title=artifact.title,
+                    filename=display_filename,
+                    stored_filename=stored_filename,
+                    file_path=dest_media_path,
+                    media_type=task.media_type,
+                    extension=ext.lstrip("."),
+                    size_bytes=size_bytes,
+                    duration_seconds=duration_seconds,
+                    video_codec=video_codec,
+                    audio_codec=audio_codec,
+                    width=width,
+                    height=height,
+                    thumbnail_path=dest_thumb_path,
+                    created_at=now,
+                )
+
+                with self._state_lock:
+                    if cancel_event.is_set() or task.status in (
+                        TaskStatus.CANCELLING,
+                        TaskStatus.CANCELLED,
+                    ):
+                        raise DownloadCancelledError("Download cancelled by user.")
+
+                    self.gallery_service.register_file(media_file)
+                    registration_completed = True
+
+                    self._active_task_ids.discard(task.id)
+                    self._active_count = len(self._active_task_ids)
+                    self._last_progress_broadcast.pop(task.id, None)
+
+                    task.status = TaskStatus.COMPLETED
+                    task.progress = 100.0
+                    if task.downloaded_bytes is None:
+                        task.downloaded_bytes = size_bytes
+                    if task.total_bytes is None:
+                        task.total_bytes = size_bytes
+                    task.speed_bytes_per_sec = None
+                    task.eta_seconds = 0
+                    task.file_id = file_id
+                    task.updated_at = now
+                    task.completed_at = now
+                    self._persist_task(task)
+                    completed_payload = self._build_task_update_payload_locked(task)
 
             shutil.rmtree(task_temp_dir, ignore_errors=True)
             self._publish_event(completed_payload)

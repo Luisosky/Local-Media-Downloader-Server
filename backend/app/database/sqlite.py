@@ -132,12 +132,14 @@ class SQLiteDatabase:
         self.thumbnails_dir = thumbnails_dir.resolve()
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._closed = False
 
     def initialize(self) -> None:
         """Open the SQLite connection, configure pragmas, and apply migrations."""
         with self._lock:
             if self._conn is not None:
                 return
+            self._closed = False
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
                 str(self.db_path),
@@ -153,6 +155,8 @@ class SQLiteDatabase:
             self._apply_migrations(conn)
 
     def _require_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("SQLite database connection has been closed.")
         if self._conn is None:
             self.initialize()
         assert self._conn is not None
@@ -174,6 +178,7 @@ class SQLiteDatabase:
     def close(self) -> None:
         """Close the active SQLite connection cleanly."""
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._conn.close()

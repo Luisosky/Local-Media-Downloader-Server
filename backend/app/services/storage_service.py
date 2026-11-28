@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import shutil
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from app.core.config import Settings
 from app.core.security import (
@@ -23,6 +24,7 @@ from app.services.gallery_service import GalleryService
 logger = logging.getLogger(__name__)
 
 _PRESERVED_NAMES = frozenset({".gitkeep"})
+_DEFAULT_STAGING_GRACE_SECONDS = 60.0
 
 
 def _is_staging_temp_file(path: Path) -> bool:
@@ -71,6 +73,25 @@ def _directory_metrics(directory: Path) -> dict[str, int]:
     return {"bytes": total_bytes, "file_count": file_count}
 
 
+def _database_metrics(settings: Settings) -> dict[str, int]:
+    """Measure SQLite database files whether in default database_dir or a custom path."""
+    db_path = settings.resolved_database_path
+    if db_path.parent == settings.database_dir:
+        return _directory_metrics(settings.database_dir)
+
+    total_bytes = 0
+    file_count = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{db_path}{suffix}")
+        try:
+            if not candidate.is_symlink() and candidate.is_file():
+                total_bytes += candidate.stat().st_size
+                file_count += 1
+        except OSError:
+            continue
+    return {"bytes": total_bytes, "file_count": file_count}
+
+
 class StorageService:
     """Manages disk usage reporting, quota enforcement, cleanup, and pruning."""
 
@@ -83,7 +104,15 @@ class StorageService:
         self.settings = settings
         self.database = database
         self.gallery_service = gallery_service
+        # Lock order invariant: _cleanup_lock -> worker._state_lock -> gallery._lock -> database._lock
         self._cleanup_lock = threading.Lock()
+
+    @contextmanager
+    def promotion_lock(self) -> Iterator[None]:
+        """Serialize post-download quota checks, file promotion, and DB registration
+        against concurrent promotions, orphan sweeps, and library pruning."""
+        with self._cleanup_lock:
+            yield
 
     def get_quota_used_bytes(self, *, include_temporary: bool = True) -> int:
         """Compute total managed media storage bytes subject to max_storage_mb."""
@@ -137,7 +166,7 @@ class StorageService:
         downloads_metrics = _directory_metrics(self.settings.downloads_dir)
         temporary_metrics = _directory_metrics(self.settings.temporary_dir)
         thumbnails_metrics = _directory_metrics(self.settings.thumbnails_dir)
-        database_metrics = _directory_metrics(self.settings.database_dir)
+        database_metrics = _database_metrics(self.settings)
 
         quota_used_bytes = (
             downloads_metrics["bytes"]
@@ -244,30 +273,42 @@ class StorageService:
         self,
         *,
         active_task_ids: Optional[set[str]] = None,
+        get_active_task_ids: Optional[Callable[[], set[str]]] = None,
         clean_temporary: bool = True,
         clean_orphans: bool = False,
         prune_missing_records: bool = False,
         min_age_seconds: float = 0.0,
+        is_startup_cleanup: bool = False,
         on_file_refs_cleared: Optional[Callable[[list[str]], None]] = None,
     ) -> dict[str, int]:
         """Safely clean temporary leftovers, orphaned files, and dangling DB rows."""
-        protected_ids = active_task_ids or set()
+        base_protected = set(active_task_ids or set())
+
+        def _current_protected_ids() -> set[str]:
+            if get_active_task_ids is not None:
+                return base_protected | get_active_task_ids()
+            return base_protected
+
         now_ts = time.time()
         removed_temp_items = 0
         removed_orphan_files = 0
         pruned_missing_records = 0
         freed_bytes = 0
+        cleared_task_ids: list[str] = []
 
         with self._cleanup_lock:
             if clean_temporary:
                 temp_root = self.settings.temporary_dir
                 if temp_root.is_dir():
                     for entry in list(temp_root.iterdir()):
-                        if entry.name in _PRESERVED_NAMES or entry.name in protected_ids:
+                        if entry.name in _PRESERVED_NAMES:
+                            continue
+                        # Re-query live active task IDs right before deleting each entry
+                        if entry.name in _current_protected_ids():
                             continue
                         if min_age_seconds > 0:
                             try:
-                                if (now_ts - entry.stat().st_mtime) < min_age_seconds:
+                                if (now_ts - entry.lstat().st_mtime) < min_age_seconds:
                                     continue
                             except OSError:
                                 pass
@@ -287,8 +328,14 @@ class StorageService:
                                 "Failed to remove temporary entry %s: %s", entry, exc
                             )
 
-                # Also sweep stale staging .tmp files in downloads/ and thumbnails/
-                staging_min_age = max(min_age_seconds, 60.0) if protected_ids else min_age_seconds
+                # Sweep stale staging .tmp files in downloads/ and thumbnails/.
+                # Keep a safety grace window during live operation so active EXDEV copies
+                # are never disturbed; startup cleanup sweeps with 0 grace.
+                staging_min_age = (
+                    0.0
+                    if is_startup_cleanup
+                    else max(min_age_seconds, _DEFAULT_STAGING_GRACE_SECONDS)
+                )
                 for target_dir in (
                     self.settings.downloads_dir,
                     self.settings.thumbnails_dir,
@@ -296,11 +343,14 @@ class StorageService:
                     if not target_dir.is_dir():
                         continue
                     for entry in list(target_dir.iterdir()):
-                        if not _is_staging_temp_file(entry) or not entry.is_file():
+                        if not _is_staging_temp_file(entry):
+                            continue
+                        is_link = entry.is_symlink()
+                        if not is_link and not entry.is_file():
                             continue
                         if staging_min_age > 0:
                             try:
-                                if (now_ts - entry.stat().st_mtime) < staging_min_age:
+                                if (now_ts - entry.lstat().st_mtime) < staging_min_age:
                                     continue
                             except OSError:
                                 pass
@@ -315,6 +365,8 @@ class StorageService:
                             )
 
             if clean_orphans:
+                # Safe under _cleanup_lock because worker holds promotion_lock() across
+                # promotion + SQLite registration.
                 referenced_stored, referenced_thumbs = (
                     self.database.get_referenced_filenames()
                 )
@@ -348,17 +400,15 @@ class StorageService:
 
             if prune_missing_records:
                 all_files, _ = self.database.list_media_files(sort="oldest")
-                cleared_task_ids: list[str] = []
                 for media_file in all_files:
                     if self.gallery_service.file_exists_on_disk(media_file):
                         continue
-                    # Clean up stray thumbnail if media file vanished
                     if media_file.thumbnail_path is not None:
                         try:
                             resolved_thumb = ensure_path_within_directory(
                                 media_file.thumbnail_path, self.settings.thumbnails_dir
                             )
-                            if resolved_thumb.is_file():
+                            if not resolved_thumb.is_symlink() and resolved_thumb.is_file():
                                 freed_bytes += _entry_size_bytes(resolved_thumb)
                                 resolved_thumb.unlink(missing_ok=True)
                         except (SecurityValidationError, OSError):
@@ -370,8 +420,8 @@ class StorageService:
                             self.database.clear_file_reference(media_file.id)
                         )
 
-                if cleared_task_ids and on_file_refs_cleared is not None:
-                    on_file_refs_cleared(cleared_task_ids)
+        if cleared_task_ids and on_file_refs_cleared is not None:
+            on_file_refs_cleared(cleared_task_ids)
 
         return {
             "removed_temp_items": removed_temp_items,

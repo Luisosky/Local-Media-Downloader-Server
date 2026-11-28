@@ -41,7 +41,7 @@
   let pruneMissingRecords = $state(false);
 
   let pruneMode = $state<'keep_latest' | 'older_than_days' | 'target_free_mb'>('keep_latest');
-  let pruneValue = $state(20);
+  let pruneValue = $state<number | string | null>(20);
   let confirmPrune = $state(false);
   let pruneRunning = $state(false);
 
@@ -65,6 +65,45 @@
   const historyTotalPages = $derived(
     Math.max(1, Math.ceil(historyTotal / HISTORY_PAGE_SIZE)),
   );
+
+  const pruneBounds = $derived.by(() => {
+    switch (pruneMode) {
+      case 'keep_latest':
+        return { min: 0, max: 10000 };
+      case 'older_than_days':
+        return { min: 0, max: 3650 };
+      case 'target_free_mb':
+        return { min: 1, max: 1048576 };
+    }
+  });
+
+  function parsePruneValue(raw: number | string | null | undefined): number | null {
+    if (raw === null || raw === undefined) {
+      return null;
+    }
+    const text = String(raw).trim();
+    if (!text) {
+      return null;
+    }
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+      return null;
+    }
+    if (parsed < pruneBounds.min || parsed > pruneBounds.max) {
+      return null;
+    }
+    return parsed;
+  }
+
+  const parsedPruneValue = $derived(parsePruneValue(pruneValue));
+
+  function formatSweepDuration(seconds: number): string {
+    if (seconds < 60) {
+      return `${seconds}s`;
+    }
+    const minutes = Math.round(seconds / 60);
+    return `${minutes} min`;
+  }
 
   function isAbortError(err: unknown): boolean {
     return (
@@ -164,6 +203,7 @@
     const controller = new AbortController();
     historyController = controller;
     historyLoading = true;
+    actionError = null;
 
     try {
       const result = await listDownloadsHistory(
@@ -177,6 +217,15 @@
       );
 
       if (historyController !== controller || controller.signal.aborted) {
+        return;
+      }
+
+      if (historyPage > 0 && result.items.length === 0 && result.total > 0) {
+        historyTotal = result.total;
+        historyPage = Math.max(0, Math.ceil(result.total / HISTORY_PAGE_SIZE) - 1);
+        historyController = null;
+        historyLoading = false;
+        void fetchHistory();
         return;
       }
 
@@ -238,9 +287,10 @@
       return;
     }
 
-    const numericValue = Math.max(0, Math.floor(Number(pruneValue)));
-    if (!Number.isFinite(numericValue) || (pruneMode === 'target_free_mb' && numericValue < 1)) {
-      actionError = 'Please enter a valid numeric threshold for pruning.';
+    const numericValue = parsePruneValue(pruneValue);
+    if (numericValue === null) {
+      confirmPrune = false;
+      actionError = `Enter a whole number between ${pruneBounds.min} and ${pruneBounds.max}.`;
       return;
     }
 
@@ -486,8 +536,8 @@
           </div>
           <p class="mt-1.5 text-[11px] text-slate-500">
             Auto temp sweep: {stats.limits.temp_cleanup_interval_seconds > 0
-              ? `every ${Math.round(stats.limits.temp_cleanup_interval_seconds / 60)} min`
-              : 'disabled'} · Max temp age: {Math.round(stats.limits.temp_file_max_age_seconds / 60)} min
+              ? `every ${formatSweepDuration(stats.limits.temp_cleanup_interval_seconds)}`
+              : 'disabled'} · Max temp age: {formatSweepDuration(stats.limits.temp_file_max_age_seconds)}
           </p>
         </div>
       </div>
@@ -617,7 +667,9 @@
           </span>
           <input
             type="number"
-            min={pruneMode === 'target_free_mb' ? 1 : 0}
+            min={pruneBounds.min}
+            max={pruneBounds.max}
+            step="1"
             bind:value={pruneValue}
             oninput={() => (confirmPrune = false)}
             class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
@@ -625,14 +677,27 @@
         </label>
       </div>
 
+      {#if parsedPruneValue === null}
+        <p class="mt-2 text-[11px] text-amber-300">
+          Enter a whole number between {pruneBounds.min} and {pruneBounds.max}.
+        </p>
+      {/if}
+
       <div class="mt-4">
         {#if confirmPrune}
           <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs">
-            <span class="text-rose-200">Permanently delete matching oldest files?</span>
+            <span class="text-rose-200">
+              Permanently delete matching oldest files
+              ({pruneMode === 'keep_latest'
+                ? `keeping ${parsedPruneValue}`
+                : pruneMode === 'older_than_days'
+                  ? `older than ${parsedPruneValue} day(s)`
+                  : `freeing ≥ ${parsedPruneValue} MB`})?
+            </span>
             <div class="flex items-center gap-2">
               <button
                 type="button"
-                disabled={pruneRunning}
+                disabled={pruneRunning || parsedPruneValue === null}
                 onclick={() => void handlePruneSubmit()}
                 class="rounded-lg bg-rose-500 px-3 py-1.5 font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
               >
@@ -651,9 +716,9 @@
         {:else}
           <button
             type="button"
-            disabled={pruneRunning}
+            disabled={pruneRunning || parsedPruneValue === null}
             onclick={() => (confirmPrune = true)}
-            class="rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+            class="rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Prune library files...
           </button>
@@ -692,8 +757,9 @@
             </button>
             <button
               type="button"
+              disabled={clearingHistory}
               onclick={() => (confirmClearMode = 'none')}
-              class="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300"
+              class="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 disabled:opacity-50"
             >
               Cancel
             </button>
@@ -738,6 +804,8 @@
         <option value="failed">Failed</option>
         <option value="cancelled">Cancelled</option>
         <option value="downloading">Downloading</option>
+        <option value="processing">Processing</option>
+        <option value="cancelling">Cancelling</option>
         <option value="queued">Queued</option>
       </select>
     </div>

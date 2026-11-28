@@ -21,6 +21,7 @@
     formatEta,
     formatSpeed,
     isTaskCancellable,
+    isTaskTerminal,
   } from '../services/formatters';
   import UrlAnalyzerForm from '../components/UrlAnalyzerForm.svelte';
   import MediaPreviewCard from '../components/MediaPreviewCard.svelte';
@@ -362,6 +363,13 @@
           queueStats = event.queue;
           sseError = null;
           tasksError = null;
+          if (
+            queuedTaskId !== null &&
+            !event.tasks.some((entry) => entry.id === queuedTaskId)
+          ) {
+            queuedTaskId = null;
+            lastCreatedTask = null;
+          }
           onQueueStatsChange?.(event.queue);
         },
         onTaskUpdate: (event) => {
@@ -371,10 +379,9 @@
           sseError = null;
           onQueueStatsChange?.(event.queue);
           if (
-            previous?.status !== event.task.status &&
-            (event.task.status === 'completed' ||
-              event.task.status === 'failed' ||
-              event.task.status === 'cancelled')
+            previous !== undefined &&
+            !isTaskTerminal(previous.status) &&
+            isTaskTerminal(event.task.status)
           ) {
             onTaskSettled?.();
           }

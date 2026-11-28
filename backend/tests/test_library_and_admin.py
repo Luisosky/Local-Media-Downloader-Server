@@ -584,3 +584,96 @@ def test_prune_older_than_days_and_target_free_mb(tmp_path: Path) -> None:
         assert res_mb.status_code == 200
         assert res_mb.json()["deleted_files"] == 2
         assert res_mb.json()["storage"]["counts"]["files_total"] == 0
+
+
+def test_concurrent_promotions_enforce_storage_quota_atomically(tmp_path: Path) -> None:
+    """Two simultaneous 600 KB downloads under a 1 MB quota must never both promote."""
+    cfg = _settings(tmp_path, max_concurrent_downloads=2, max_storage_mb=1)
+    fake_yt = Phase4FakeYtDlpService(payload_size_bytes=600 * 1024)
+    u1, u2 = "https://example.com/race-1", "https://example.com/race-2"
+    s1, s2 = threading.Event(), threading.Event()
+    rel = threading.Event()
+    fake_yt.started_events[u1] = s1
+    fake_yt.started_events[u2] = s2
+    fake_yt.release_events[u1] = rel
+    fake_yt.release_events[u2] = rel
+
+    app = create_app(settings_override=cfg, ytdlp_service=fake_yt)
+    with TestClient(app) as client:
+        assert client.post("/api/downloads", json={"url": u1}).status_code == 202
+        assert client.post("/api/downloads", json={"url": u2}).status_code == 202
+        assert s1.wait(timeout=3.0) and s2.wait(timeout=3.0)
+
+        # Release both downloads at the exact same moment so both race promotion
+        rel.set()
+        settled = _wait_settled(client, 2)
+        statuses = sorted(t["status"] for t in settled)
+        assert statuses == ["completed", "failed"]
+        failed_task = next(t for t in settled if t["status"] == "failed")
+        assert "quota" in (failed_task["error_message"] or "").lower()
+        assert len(client.get("/api/files").json()) == 1
+
+
+def test_live_cleanup_protects_newly_active_task_and_fresh_staging_file(
+    tmp_path: Path,
+) -> None:
+    cfg = _settings(tmp_path)
+    fake_yt = Phase4FakeYtDlpService()
+    app = create_app(settings_override=cfg, ytdlp_service=fake_yt)
+
+    with TestClient(app) as client:
+        storage_svc = app.state.storage_service
+
+        # Create two temp folders; dynamically mark one active via callback
+        dynamic_id = "c" * 32
+        stale_id = "d" * 32
+        (cfg.temporary_dir / dynamic_id).mkdir(parents=True, exist_ok=True)
+        (cfg.temporary_dir / dynamic_id / "part.bin").write_bytes(b"live")
+        (cfg.temporary_dir / stale_id).mkdir(parents=True, exist_ok=True)
+        (cfg.temporary_dir / stale_id / "old.bin").write_bytes(b"old")
+
+        # Create a fresh EXDEV staging .tmp file inside downloads/ (mtime = now)
+        fresh_staging = cfg.downloads_dir / ".abc123.deadbe.tmp"
+        fresh_staging.write_bytes(b"copying-now")
+
+        result = storage_svc.cleanup_storage(
+            get_active_task_ids=lambda: {dynamic_id},
+            clean_temporary=True,
+            is_startup_cleanup=False,
+        )
+
+        assert result["removed_temp_items"] == 1
+        assert (cfg.temporary_dir / dynamic_id).is_dir()
+        assert not (cfg.temporary_dir / stale_id).exists()
+        assert fresh_staging.is_file()
+
+        # Startup cleanup (is_startup_cleanup=True) removes staging files with 0 grace
+        startup_result = storage_svc.cleanup_storage(
+            active_task_ids=set(),
+            clean_temporary=True,
+            is_startup_cleanup=True,
+        )
+        assert startup_result["removed_temp_items"] >= 1
+        assert not fresh_staging.exists()
+
+        # Delete non-existent / invalid task IDs return 404 / 400
+        assert client.delete(f"/api/downloads/{'f' * 32}").status_code == 404
+        assert client.delete("/api/downloads/invalid-id").status_code == 400
+
+
+def test_sqlite_closed_database_does_not_silently_reopen(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path)
+    db = SQLiteDatabase(
+        cfg.resolved_database_path,
+        downloads_dir=cfg.downloads_dir,
+        thumbnails_dir=cfg.thumbnails_dir,
+    )
+    db.initialize()
+    db.close()
+
+    try:
+        db.get_task_status_counts()
+        raise AssertionError("Expected RuntimeError when querying closed SQLiteDatabase")
+    except RuntimeError as exc:
+        assert "closed" in str(exc).lower()
+

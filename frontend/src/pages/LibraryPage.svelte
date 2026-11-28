@@ -100,11 +100,17 @@
         return;
       }
 
+      if (currentPage > 0 && result.items.length === 0 && result.total > 0) {
+        totalFiles = result.total;
+        currentPage = Math.max(0, Math.ceil(result.total / PAGE_SIZE) - 1);
+        fetchController = null;
+        loading = false;
+        void fetchLibrary();
+        return;
+      }
+
       files = result.items;
       totalFiles = result.total;
-      if (currentPage > 0 && result.items.length === 0 && result.total > 0) {
-        currentPage = Math.max(0, Math.ceil(result.total / PAGE_SIZE) - 1);
-      }
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
@@ -258,7 +264,10 @@
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onclick={() => void fetchLibrary()}
+          onclick={() => {
+            brokenThumbIds = new Set();
+            void fetchLibrary();
+          }}
           disabled={loading}
           class="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-60"
         >
@@ -559,10 +568,17 @@
 </div>
 
 {#if previewFile}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-label={`Playing ${previewFile.title}`}
+    onclick={(event) => {
+      if (event.target === event.currentTarget) {
+        previewFile = null;
+      }
+    }}
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm"
   >
     <div class="w-full max-w-3xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
@@ -608,7 +624,11 @@
             controls
             autoplay
             playsinline
-            poster={previewFile.has_thumbnail ? getFileThumbnailUrl(previewFile.id) : undefined}
+            poster={
+              previewFile.has_thumbnail && !brokenThumbIds.has(previewFile.id)
+                ? getFileThumbnailUrl(previewFile.id)
+                : undefined
+            }
             src={getFileStreamUrl(previewFile.id)}
             class="max-h-[70vh] w-full rounded-lg bg-black"
           ></video>
