@@ -84,9 +84,21 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       ├── App.svelte
 │       ├── app.css
 │       ├── main.ts
+│       ├── vite-env.d.ts
 │       ├── components/
+│       │   ├── FormatSelector.svelte
+│       │   ├── MediaPreviewCard.svelte
+│       │   ├── ServerStatusBadge.svelte
+│       │   └── UrlAnalyzerForm.svelte
 │       ├── pages/
-│       └── services/
+│       │   └── AnalyzerPage.svelte
+│       ├── services/
+│       │   ├── api.ts
+│       │   ├── api.test.ts
+│       │   ├── formatters.ts
+│       │   └── formatters.test.ts
+│       └── types/
+│           └── api.ts
 └── storage/
     ├── downloads/
     ├── thumbnails/
@@ -103,9 +115,9 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 * **Seguridad y límites:** Validar URLs, impedir comandos o flags arbitrarios enviados por el usuario, separar `temporary/` de `downloads/`, usar IDs no predecibles y aplicar límites de concurrencia, tamaño y espacio en disco.
 * **Alcance:** `yt-dlp` aplica a sitios compatibles; no es un descargador universal de cualquier archivo web ni elude DRM, y su uso debe respetar derechos de autor y términos de cada plataforma.
 
-## Ejecución rápida (Fase 1 - Backend y LAN)
+## Ejecución rápida (Backend, Frontend y LAN)
 
-### Opción A: Entorno local con Python 3.12
+### Opción A: Entorno local con Python 3.12 (Backend)
 
 ```powershell
 cd backend
@@ -113,6 +125,17 @@ cd backend
 ```
 
 > Requiere `FFmpeg` / `FFprobe` disponibles en `PATH` (o configurar `FFMPEG_LOCATION`) y dependencias instaladas en `backend/.venv` desde `requirements.txt`.
+
+### Frontend local con Svelte 5 y Vite (Fase 2)
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+* Con el backend activo en el puerto `8000`, Vite sirve la interfaz en `http://localhost:5173` (`host: true`) y redirige `/api` y `/health` al backend (`VITE_PROXY_TARGET`, por defecto `http://127.0.0.1:8000`).
+* Para probar la aplicación desde otro dispositivo en la misma red local, abre `http://<IP_LOCAL>:5173` en su navegador (permite el puerto TCP `5173` en el perfil de red privada del firewall).
 
 ### Opción B: Docker Compose
 
@@ -122,8 +145,9 @@ docker compose up --build backend
 
 ### Acceso desde la red local (LAN)
 
-1. Abre únicamente el puerto TCP `8000` en el perfil de red privada del firewall del servidor (evita exponer el puerto directamente a Internet).
-2. Desde otro dispositivo conectado a la misma LAN, comprueba el estado y la documentación interactiva de FastAPI usando la IP local del servidor:
+1. Abre únicamente los puertos TCP necesarios (`8000` para el backend y `5173` si usas el servidor de desarrollo Vite) en el perfil de red privada del firewall del servidor (evita exponer los puertos directamente a Internet).
+2. Desde otro dispositivo conectado a la misma LAN, comprueba la interfaz y la API usando la IP local del servidor:
+   * `http://<IP_LOCAL>:5173` (interfaz Svelte 5)
    * `http://<IP_LOCAL>:8000/health`
    * `http://<IP_LOCAL>:8000/docs`
 
