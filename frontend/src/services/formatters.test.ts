@@ -9,8 +9,10 @@ import {
   filterAndSortFormats,
   formatBitrate,
   formatBytes,
+  formatDateTime,
   formatDuration,
   formatEta,
+  formatResolutionLabel,
   formatSpeed,
   getFormatSize,
   isTaskCancellable,
@@ -375,5 +377,22 @@ describe('task status predicates', () => {
     for (const [status, result] of Object.entries(expected)) {
       expect(isTaskTerminal(status as TaskStatus)).toBe(result);
     }
+  });
+});
+
+describe('formatDateTime and formatResolutionLabel', () => {
+  it('handles missing or invalid dates safely and formats valid ISO timestamps', () => {
+    expect(formatDateTime(null)).toBe('--');
+    expect(formatDateTime(undefined)).toBe('--');
+    expect(formatDateTime('not-a-date')).toBe('--');
+    expect(formatDateTime('2026-11-28T12:30:00Z')).not.toBe('--');
+  });
+
+  it('formats valid resolutions and returns null for invalid dimensions', () => {
+    expect(formatResolutionLabel(1920, 1080)).toBe('1920x1080');
+    expect(formatResolutionLabel(1280.4, 720.2)).toBe('1280x720');
+    expect(formatResolutionLabel(null, 1080)).toBeNull();
+    expect(formatResolutionLabel(0, 1080)).toBeNull();
+    expect(formatResolutionLabel(-1, 720)).toBeNull();
   });
 });

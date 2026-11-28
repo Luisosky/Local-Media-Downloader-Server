@@ -23,8 +23,14 @@ from app.core.security import (
     validate_entity_id,
 )
 from app.database.models import DownloadTask, MediaFile, MediaType, TaskStatus
+from app.database.sqlite import (
+    ACTIVE_TASK_STATUSES,
+    SQLiteDatabase,
+    TERMINAL_TASK_STATUSES,
+)
 from app.services.gallery_service import GalleryService
 from app.services.media_service import MediaProcessingError, MediaService
+from app.services.storage_service import StorageService
 from app.services.ytdlp_service import (
     DownloadCancelledError,
     DownloadProgress,
@@ -70,7 +76,7 @@ def _promote_file_safely(src: Path, dest: Path, allowed_dir: Path) -> Path:
 
 
 class DownloadWorker:
-    """Manages queued download tasks with bounded concurrency."""
+    """Manages queued download tasks with bounded concurrency and SQLite persistence."""
 
     _promote_file_safely = staticmethod(_promote_file_safely)
 
@@ -80,16 +86,21 @@ class DownloadWorker:
         ytdlp_service: YtDlpService,
         media_service: MediaService,
         gallery_service: GalleryService,
+        database: Optional[SQLiteDatabase] = None,
+        storage_service: Optional[StorageService] = None,
     ) -> None:
         self.settings = settings
         self.ytdlp_service = ytdlp_service
         self.media_service = media_service
         self.gallery_service = gallery_service
+        self.database = database
+        self.storage_service = storage_service
 
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._tasks: dict[str, DownloadTask] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._worker_tasks: list[asyncio.Task[None]] = []
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._active_task_ids: set[str] = set()
         self._active_count = 0
         self._running = False
@@ -100,34 +111,68 @@ class DownloadWorker:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_progress_broadcast: dict[str, float] = {}
 
+    def _persist_task(self, task: DownloadTask) -> None:
+        """Persist task state to SQLite when a database backend is wired."""
+        if self.database is not None:
+            self.database.upsert_task(task)
+
+    def _hydrate_from_database(self) -> None:
+        """Reconcile interrupted jobs and hydrate recent history from SQLite."""
+        if self.database is None:
+            return
+        self.database.initialize()
+        reconciled = self.database.reconcile_interrupted_tasks()
+        if reconciled > 0:
+            logger.info("Reconciled %d interrupted task(s) from previous run.", reconciled)
+
+        recent_tasks, _ = self.database.list_tasks(
+            limit=max(self.settings.sse_snapshot_limit, 100)
+        )
+        with self._state_lock:
+            self._tasks = {task.id: task for task in recent_tasks}
+
     async def start(self) -> None:
-        """Start worker coroutines after ensuring storage dirs and cleaning orphans."""
+        """Start worker coroutines after hydrating SQLite and cleaning orphan temps."""
         if self._running:
             return
         self._loop = asyncio.get_running_loop()
         self.settings.ensure_storage_dirs()
+        self._hydrate_from_database()
         self._cleanup_temporary_dir()
         self._running = True
         self._worker_tasks = [
             asyncio.create_task(self._worker_loop(idx), name=f"download-worker-{idx}")
             for idx in range(self.settings.max_concurrent_downloads)
         ]
+        if (
+            self.storage_service is not None
+            and self.settings.temp_cleanup_interval_seconds > 0
+        ):
+            self._cleanup_task = asyncio.create_task(
+                self._periodic_cleanup_loop(),
+                name="storage-temp-cleanup",
+            )
 
     async def stop(self) -> None:
-        """Cancel active downloads, stop workers, and notify open SSE subscribers."""
+        """Cancel active downloads, stop workers and cleanup loop, and notify SSE clients."""
         self._running = False
         with self._state_lock:
             cancel_events = list(self._cancel_events.values())
         for cancel_event in cancel_events:
             cancel_event.set()
 
-        for worker_task in self._worker_tasks:
-            worker_task.cancel()
+        tasks_to_cancel: list[asyncio.Task[None]] = list(self._worker_tasks)
+        if self._cleanup_task is not None:
+            tasks_to_cancel.append(self._cleanup_task)
 
-        if self._worker_tasks:
-            await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+        for bg_task in tasks_to_cancel:
+            bg_task.cancel()
+
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
 
         self._worker_tasks.clear()
+        self._cleanup_task = None
         with self._state_lock:
             self._active_task_ids.clear()
             self._active_count = 0
@@ -135,8 +180,49 @@ class DownloadWorker:
 
         await self._broadcast_shutdown_sentinel()
 
+    async def _periodic_cleanup_loop(self) -> None:
+        """Periodically sweep stale temporary artifacts without disturbing active tasks."""
+        interval = float(self.settings.temp_cleanup_interval_seconds)
+        while self._running and interval > 0:
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
+
+            if not self._running or self.storage_service is None:
+                break
+
+            try:
+                active_ids = self.get_active_task_ids()
+                result = await asyncio.to_thread(
+                    self.storage_service.cleanup_storage,
+                    active_task_ids=active_ids,
+                    clean_temporary=True,
+                    clean_orphans=False,
+                    prune_missing_records=False,
+                    min_age_seconds=float(self.settings.temp_file_max_age_seconds),
+                )
+                if result["removed_temp_items"] > 0:
+                    logger.info(
+                        "Periodic temp cleanup removed %d item(s), freeing %d bytes.",
+                        result["removed_temp_items"],
+                        result["freed_bytes"],
+                    )
+            except Exception:
+                logger.exception("Periodic temporary cleanup failed.")
+
     def _cleanup_temporary_dir(self) -> None:
         """Remove orphaned files and directories inside temporary_dir except .gitkeep."""
+        if self.storage_service is not None:
+            self.storage_service.cleanup_storage(
+                active_task_ids=set(),
+                clean_temporary=True,
+                clean_orphans=False,
+                prune_missing_records=False,
+                min_age_seconds=0.0,
+            )
+            return
+
         temp_root = self.settings.temporary_dir
         if not temp_root.is_dir():
             return
@@ -153,6 +239,16 @@ class DownloadWorker:
                     entry.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Failed to remove orphaned temporary entry %s: %s", entry, exc)
+
+    def get_active_task_ids(self) -> set[str]:
+        """Return IDs of tasks currently active, queued, or cancelling."""
+        with self._state_lock:
+            non_terminal = {
+                task.id
+                for task in self._tasks.values()
+                if task.status in ACTIVE_TASK_STATUSES
+            }
+            return set(self._active_task_ids) | non_terminal
 
     @asynccontextmanager
     async def subscribe(
@@ -245,25 +341,40 @@ class DownloadWorker:
             },
         }
 
+    def _build_snapshot_data_locked(self) -> dict[str, Any]:
+        """Serialize bounded snapshot payload (all active + recent terminal tasks)."""
+        all_tasks = sorted(
+            self._tasks.values(), key=lambda t: t.created_at, reverse=True
+        )
+        active_tasks = [t for t in all_tasks if t.status in ACTIVE_TASK_STATUSES]
+        terminal_tasks = [
+            t for t in all_tasks if t.status not in ACTIVE_TASK_STATUSES
+        ][: self.settings.sse_snapshot_limit]
+        combined = sorted(
+            [*active_tasks, *terminal_tasks],
+            key=lambda t: t.created_at,
+            reverse=True,
+        )
+        return {
+            "tasks": [
+                DownloadTaskResponse.from_model(task).model_dump(mode="json")
+                for task in combined
+            ],
+            "queue": self._get_queue_stats_locked(),
+        }
+
     def get_snapshot_payload(self) -> dict[str, Any]:
-        """Return serialized snapshot of all tasks and queue metrics."""
+        """Return serialized snapshot of active and recent tasks plus queue metrics."""
         with self._state_lock:
-            tasks = sorted(
-                self._tasks.values(), key=lambda t: t.created_at, reverse=True
-            )
-            return {
-                "tasks": [
-                    DownloadTaskResponse.from_model(task).model_dump(mode="json")
-                    for task in tasks
-                ],
-                "queue": self._get_queue_stats_locked(),
-            }
+            return self._build_snapshot_data_locked()
 
     def get_task_update_payload(self, task_id: str) -> Optional[dict[str, Any]]:
         """Return serialized task_update data for a single task ID."""
         validate_entity_id(task_id)
         with self._state_lock:
             task = self._tasks.get(task_id)
+            if task is None and self.database is not None:
+                task = self.database.get_task(task_id)
             if task is None:
                 return None
             return {
@@ -274,10 +385,12 @@ class DownloadWorker:
     async def enqueue(
         self, request: CreateDownloadRequest, validated_url: str
     ) -> DownloadTask:
-        """Validate available disk space and enqueue a new download task."""
+        """Validate disk space and storage quota, persist, and enqueue a download task."""
         check_free_disk_space(
             self.settings.resolved_storage_dir, self.settings.min_free_disk_mb
         )
+        if self.storage_service is not None:
+            self.storage_service.check_storage_quota(include_temporary=True)
 
         now = _utc_now()
         task_id = generate_entity_id()
@@ -301,6 +414,7 @@ class DownloadWorker:
         )
 
         with self._state_lock:
+            self._persist_task(task)
             self._tasks[task_id] = task
             self._cancel_events[task_id] = threading.Event()
             payload = self._build_task_update_payload_locked(task)
@@ -310,21 +424,80 @@ class DownloadWorker:
         return task
 
     def list_tasks(
-        self, status: Optional[TaskStatus] = None
+        self,
+        status: Optional[TaskStatus] = None,
+        *,
+        media_type: Optional[MediaType] = None,
+        query: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> list[DownloadTask]:
-        """List download tasks sorted newest first, optionally filtered by status."""
+        """List download tasks sorted newest first with optional filters."""
+        items, _ = self.list_tasks_with_total(
+            status=status,
+            media_type=media_type,
+            query=query,
+            limit=limit,
+            offset=offset,
+        )
+        return items
+
+    def list_tasks_with_total(
+        self,
+        *,
+        status: Optional[TaskStatus] = None,
+        media_type: Optional[MediaType] = None,
+        query: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> tuple[list[DownloadTask], int]:
+        """Query persisted download tasks merged with live progress for active jobs."""
+        if self.database is not None:
+            tasks, total = self.database.list_tasks(
+                status=status,
+                media_type=media_type,
+                query=query,
+                limit=limit,
+                offset=offset,
+            )
+            with self._state_lock:
+                merged = [
+                    self._tasks[t.id] if t.id in self._active_task_ids and t.id in self._tasks else t
+                    for t in tasks
+                ]
+            return merged, total
+
         with self._state_lock:
             tasks = list(self._tasks.values())
-            if status is not None:
-                tasks = [t for t in tasks if t.status == status]
+
+        if status is not None:
+            tasks = [t for t in tasks if t.status == status]
+        if media_type is not None:
+            tasks = [t for t in tasks if t.media_type == media_type]
+        if query is not None and query.strip():
+            needle = query.strip().lower()
+            tasks = [
+                t
+                for t in tasks
+                if needle in (t.title or "").lower() or needle in t.url.lower()
+            ]
+
         tasks.sort(key=lambda t: t.created_at, reverse=True)
-        return tasks
+        total = len(tasks)
+        start = max(0, offset)
+        end = start + limit if limit is not None else None
+        return tasks[start:end], total
 
     def get_task(self, task_id: str) -> Optional[DownloadTask]:
         """Look up a download task by validated ID."""
         validate_entity_id(task_id)
         with self._state_lock:
-            return self._tasks.get(task_id)
+            task = self._tasks.get(task_id)
+            if task is not None:
+                return task
+        if self.database is not None:
+            return self.database.get_task(task_id)
+        return None
 
     async def cancel(self, task_id: str) -> DownloadTask:
         """Request cancellation of a queued or active download task."""
@@ -332,6 +505,8 @@ class DownloadWorker:
         payload: Optional[dict[str, Any]] = None
         with self._state_lock:
             task = self._tasks.get(task_id)
+            if task is None and self.database is not None:
+                task = self.database.get_task(task_id)
             if task is None:
                 raise KeyError(f"Download task '{task_id}' was not found.")
 
@@ -356,10 +531,107 @@ class DownloadWorker:
                 task.status = TaskStatus.CANCELLING
 
             task.updated_at = now
+            self._persist_task(task)
             payload = self._build_task_update_payload_locked(task)
 
         self._publish_event(payload)
         return task
+
+    def delete_task(
+        self, task_id: str, *, delete_file: bool = False
+    ) -> tuple[bool, int]:
+        """Delete a terminal download task from history (and optionally its media file)."""
+        validate_entity_id(task_id)
+        freed_bytes = 0
+        file_id_to_delete: Optional[str] = None
+
+        with self._state_lock:
+            task = self._tasks.get(task_id)
+            if task is None and self.database is not None:
+                task = self.database.get_task(task_id)
+            if task is None:
+                raise KeyError(f"Download task '{task_id}' was not found.")
+
+            if task.status not in TERMINAL_TASK_STATUSES:
+                raise ValueError(
+                    f"Cannot delete active task in status '{task.status.value}'. Cancel it first."
+                )
+
+            if delete_file and task.file_id:
+                file_id_to_delete = task.file_id
+
+            if self.database is not None:
+                self.database.delete_task(task_id)
+            self._tasks.pop(task_id, None)
+            self._cancel_events.pop(task_id, None)
+            self._last_progress_broadcast.pop(task_id, None)
+            snapshot_payload = {
+                "event": "snapshot",
+                "task_id": None,
+                "data": self._build_snapshot_data_locked(),
+            }
+
+        if file_id_to_delete is not None:
+            try:
+                _, freed_bytes, _ = self.gallery_service.delete_file(file_id_to_delete)
+            except FileNotFoundError:
+                pass
+
+        self._publish_event(snapshot_payload)
+        return True, freed_bytes
+
+    def clear_history(self, *, status: Optional[TaskStatus] = None) -> int:
+        """Delete terminal download tasks from history and broadcast updated snapshot."""
+        if status is not None and status not in TERMINAL_TASK_STATUSES:
+            raise ValueError(
+                f"Cannot clear non-terminal status '{status.value}'."
+            )
+
+        with self._state_lock:
+            if self.database is not None:
+                deleted_ids = self.database.clear_terminal_tasks(status=status)
+            else:
+                target_statuses = (
+                    {status} if status is not None else set(TERMINAL_TASK_STATUSES)
+                )
+                deleted_ids = [
+                    tid
+                    for tid, task in self._tasks.items()
+                    if task.status in target_statuses
+                ]
+
+            for tid in deleted_ids:
+                self._tasks.pop(tid, None)
+                self._cancel_events.pop(tid, None)
+                self._last_progress_broadcast.pop(tid, None)
+
+            snapshot_payload = {
+                "event": "snapshot",
+                "task_id": None,
+                "data": self._build_snapshot_data_locked(),
+            }
+
+        if deleted_ids:
+            self._publish_event(snapshot_payload)
+        return len(deleted_ids)
+
+    def clear_file_references(self, task_ids: list[str]) -> None:
+        """Synchronize in-memory task cache and SSE clients after file deletion."""
+        if not task_ids:
+            return
+
+        payloads: list[dict[str, Any]] = []
+        now = _utc_now()
+        with self._state_lock:
+            for tid in task_ids:
+                task = self._tasks.get(tid)
+                if task is not None and task.file_id is not None:
+                    task.file_id = None
+                    task.updated_at = now
+                    payloads.append(self._build_task_update_payload_locked(task))
+
+        for payload in payloads:
+            self._publish_event(payload)
 
     def get_queue_stats(self) -> dict[str, int]:
         """Return live concurrency and queue depth metrics."""
@@ -392,6 +664,7 @@ class DownloadWorker:
                             task.speed_bytes_per_sec = None
                             task.updated_at = now
                             task.completed_at = now
+                            self._persist_task(task)
                             cancel_payload = self._build_task_update_payload_locked(task)
                         skip_task = True
                     else:
@@ -466,15 +739,17 @@ class DownloadWorker:
             task.status = TaskStatus.CANCELLED if is_cancelled else TaskStatus.FAILED
             task.error_message = None if is_cancelled else error_message
             task.speed_bytes_per_sec = None
+            task.eta_seconds = None
             task.updated_at = now
             task.completed_at = now
+            self._persist_task(task)
             payload = self._build_task_update_payload_locked(task)
         self._publish_event(payload)
 
     async def _process_task(
         self, task: DownloadTask, cancel_event: threading.Event
     ) -> None:
-        """Execute download, media probing, and atomic final storage promotion."""
+        """Execute download, media probing, quota checks, and atomic storage promotion."""
         task_temp_dir = self.settings.temporary_dir / task.id
         promoted_paths: list[Path] = []
         registration_completed = False
@@ -483,6 +758,8 @@ class DownloadWorker:
             check_free_disk_space(
                 self.settings.resolved_storage_dir, self.settings.min_free_disk_mb
             )
+            if self.storage_service is not None:
+                self.storage_service.check_storage_quota(include_temporary=True)
 
             with self._state_lock:
                 if cancel_event.is_set() or task.status in (
@@ -493,6 +770,7 @@ class DownloadWorker:
                 task.status = TaskStatus.DOWNLOADING
                 task.updated_at = _utc_now()
                 self._last_progress_broadcast.pop(task.id, None)
+                self._persist_task(task)
                 downloading_payload = self._build_task_update_payload_locked(task)
 
             self._publish_event(downloading_payload)
@@ -529,6 +807,9 @@ class DownloadWorker:
                     now_mono = time.monotonic()
                     last_broadcast = self._last_progress_broadcast.get(task.id)
                     status_changed = new_status != prev_status
+                    if status_changed:
+                        self._persist_task(task)
+
                     if new_status == TaskStatus.PROCESSING:
                         should_broadcast = status_changed
                     else:
@@ -569,6 +850,7 @@ class DownloadWorker:
                 task.speed_bytes_per_sec = None
                 task.updated_at = _utc_now()
                 if prev_status != TaskStatus.PROCESSING or prev_title != artifact.title:
+                    self._persist_task(task)
                     processing_payload = self._build_task_update_payload_locked(task)
 
             if processing_payload is not None:
@@ -597,6 +879,27 @@ class DownloadWorker:
                         task.id,
                         exc,
                     )
+
+            # Post-download size and quota guards before promoting to downloads/
+            if self.settings.max_filesize_mb > 0:
+                max_file_bytes = self.settings.max_filesize_mb * 1024 * 1024
+                if size_bytes > max_file_bytes:
+                    size_mb = round(size_bytes / (1024 * 1024), 1)
+                    raise ValueError(
+                        f"Downloaded file ({size_mb} MB) exceeds the {self.settings.max_filesize_mb} MB per-file limit."
+                    )
+
+            if self.storage_service is not None:
+                thumb_size = (
+                    artifact.thumbnail_path.stat().st_size
+                    if artifact.thumbnail_path is not None
+                    and artifact.thumbnail_path.is_file()
+                    else 0
+                )
+                self.storage_service.check_storage_quota(
+                    additional_bytes=size_bytes + thumb_size,
+                    include_temporary=False,
+                )
 
             with self._state_lock:
                 if cancel_event.is_set() or task.status in (
@@ -674,6 +977,7 @@ class DownloadWorker:
                 task.file_id = file_id
                 task.updated_at = now
                 task.completed_at = now
+                self._persist_task(task)
                 completed_payload = self._build_task_update_payload_locked(task)
 
             shutil.rmtree(task_temp_dir, ignore_errors=True)

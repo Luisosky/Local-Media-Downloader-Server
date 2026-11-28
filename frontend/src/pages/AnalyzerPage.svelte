@@ -12,6 +12,7 @@
     analyzeUrl,
     cancelDownload,
     createDownload,
+    deleteDownload,
     getFileDownloadUrl,
     listDownloads,
   } from '../services/api';
@@ -28,9 +29,10 @@
 
   interface Props {
     onQueueStatsChange?: (stats: QueueStats) => void;
+    onTaskSettled?: () => void;
   }
 
-  let { onQueueStatsChange }: Props = $props();
+  let { onQueueStatsChange, onTaskSettled }: Props = $props();
 
   let url = $state('');
   let analyzing = $state(false);
@@ -50,6 +52,7 @@
   let sseError = $state<string | null>(null);
   let cancelError = $state<string | null>(null);
   let cancellingIds = $state<Set<string>>(new Set());
+  let deletingIds = $state<Set<string>>(new Set());
 
   const queuedTask = $derived(
     queuedTaskId
@@ -221,6 +224,35 @@
     }
   }
 
+  async function handleDeleteTask(taskId: string) {
+    if (deletingIds.has(taskId)) {
+      return;
+    }
+
+    const nextDeleting = new Set(deletingIds);
+    nextDeleting.add(taskId);
+    deletingIds = nextDeleting;
+    cancelError = null;
+
+    try {
+      await deleteDownload(taskId);
+      tasks = tasks.filter((entry) => entry.id !== taskId);
+      if (queuedTaskId === taskId) {
+        queuedTaskId = null;
+        lastCreatedTask = null;
+      }
+      onTaskSettled?.();
+    } catch (err) {
+      if (!isAbortError(err)) {
+        cancelError = getErrorMessage(err, 'Failed to remove history entry.');
+      }
+    } finally {
+      const cleaned = new Set(deletingIds);
+      cleaned.delete(taskId);
+      deletingIds = cleaned;
+    }
+  }
+
   async function refreshTasks(options: { initialHydration?: boolean } = {}) {
     if (tasksController) {
       tasksController.abort();
@@ -333,10 +365,19 @@
           onQueueStatsChange?.(event.queue);
         },
         onTaskUpdate: (event) => {
+          const previous = tasks.find((entry) => entry.id === event.task.id);
           tasks = upsertDownloadTask(tasks, event.task);
           queueStats = event.queue;
           sseError = null;
           onQueueStatsChange?.(event.queue);
+          if (
+            previous?.status !== event.task.status &&
+            (event.task.status === 'completed' ||
+              event.task.status === 'failed' ||
+              event.task.status === 'cancelled')
+          ) {
+            onTaskSettled?.();
+          }
         },
         onStateChange: (state) => {
           connectionState = state;
@@ -576,7 +617,9 @@
     loading={tasksLoading}
     error={queueError}
     {cancellingIds}
+    {deletingIds}
     onCancel={handleCancelTask}
+    onDelete={handleDeleteTask}
     onRefresh={() => void refreshTasks()}
     getDownloadUrl={getFileDownloadUrl}
   />

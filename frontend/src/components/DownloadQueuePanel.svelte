@@ -22,7 +22,9 @@
     loading?: boolean;
     error?: string | null;
     cancellingIds?: ReadonlySet<string>;
+    deletingIds?: ReadonlySet<string>;
     onCancel: (taskId: string) => void;
+    onDelete?: (taskId: string) => void;
     onRefresh: () => void;
     getDownloadUrl: (fileId: string) => string;
   }
@@ -34,7 +36,9 @@
     loading = false,
     error = null,
     cancellingIds = new Set<string>(),
+    deletingIds = new Set<string>(),
     onCancel,
+    onDelete,
     onRefresh,
     getDownloadUrl
   }: Props = $props();
@@ -492,6 +496,18 @@
                   </svg>
                   <span>Download file</span>
                 </a>
+              {/if}
+
+              {#if isTerminal && onDelete}
+                <button
+                  type="button"
+                  onclick={() => onDelete(task.id)}
+                  disabled={deletingIds.has(task.id)}
+                  aria-label={`Remove ${task.title || task.id} from history`}
+                  class="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span>{deletingIds.has(task.id) ? 'Removing...' : 'Remove'}</span>
+                </button>
               {/if}
             </div>
           </div>

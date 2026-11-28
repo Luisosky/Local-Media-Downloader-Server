@@ -150,12 +150,32 @@ class MediaFileResponse(BaseModel):
     width: Optional[int] = None
     height: Optional[int] = None
     has_thumbnail: bool
+    thumbnail_url: Optional[str] = None
     download_url: str
+    stream_url: str
+    file_exists: bool = True
     created_at: datetime
 
     @classmethod
-    def from_model(cls, media_file: MediaFile) -> "MediaFileResponse":
+    def from_model(
+        cls,
+        media_file: MediaFile,
+        *,
+        file_exists: Optional[bool] = None,
+        has_thumbnail: Optional[bool] = None,
+    ) -> "MediaFileResponse":
         """Build public response schema without exposing raw server paths."""
+        thumb_exists = (
+            has_thumbnail
+            if has_thumbnail is not None
+            else (
+                media_file.thumbnail_path is not None
+                and media_file.thumbnail_path.is_file()
+            )
+        )
+        media_exists = (
+            file_exists if file_exists is not None else media_file.file_path.is_file()
+        )
         return cls(
             id=media_file.id,
             task_id=media_file.task_id,
@@ -169,11 +189,145 @@ class MediaFileResponse(BaseModel):
             audio_codec=media_file.audio_codec,
             width=media_file.width,
             height=media_file.height,
-            has_thumbnail=media_file.thumbnail_path is not None
-            and media_file.thumbnail_path.is_file(),
+            has_thumbnail=thumb_exists,
+            thumbnail_url=(
+                f"/api/files/{media_file.id}/thumbnail" if thumb_exists else None
+            ),
             download_url=f"/api/files/{media_file.id}/download",
+            stream_url=f"/api/files/{media_file.id}/download?inline=true",
+            file_exists=media_exists,
             created_at=media_file.created_at,
         )
+
+
+class DeleteFileResponse(BaseModel):
+    """Result payload after removing a file from the media library."""
+
+    id: str
+    deleted: bool
+    freed_bytes: int
+
+
+class DeleteTaskResponse(BaseModel):
+    """Result payload after removing a terminal download task from history."""
+
+    id: str
+    deleted: bool
+    freed_bytes: int = 0
+
+
+class ClearHistoryResponse(BaseModel):
+    """Result payload after clearing terminal download history entries."""
+
+    deleted_count: int
+
+
+class DiskUsageMetrics(BaseModel):
+    """Disk partition utilization metrics."""
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    used_percent: float
+
+
+class DirectoryUsageMetrics(BaseModel):
+    """Byte size and file count for a managed storage directory."""
+
+    bytes: int
+    file_count: int
+
+
+class StorageDirectoriesMetrics(BaseModel):
+    """Breakdown of storage usage across managed directories."""
+
+    downloads: DirectoryUsageMetrics
+    temporary: DirectoryUsageMetrics
+    thumbnails: DirectoryUsageMetrics
+    database: DirectoryUsageMetrics
+
+
+class StorageLimitsMetrics(BaseModel):
+    """Configured storage, file size, and cleanup limits."""
+
+    min_free_disk_mb: int
+    max_storage_mb: int
+    max_filesize_mb: int
+    temp_cleanup_interval_seconds: int
+    temp_file_max_age_seconds: int
+
+
+class StorageEntityCounts(BaseModel):
+    """Aggregate SQLite counts for library files and download history."""
+
+    files_total: int
+    video_files: int
+    audio_files: int
+    tasks_total: int
+    tasks_active: int
+    tasks_completed: int
+    tasks_failed: int
+    tasks_cancelled: int
+
+
+class StorageStatsResponse(BaseModel):
+    """Comprehensive storage health, usage breakdown, limits, and counts."""
+
+    status: Literal["ok", "warning", "critical"]
+    warnings: list[str] = Field(default_factory=list)
+    disk: DiskUsageMetrics
+    directories: StorageDirectoriesMetrics
+    managed_total_bytes: int
+    quota_used_bytes: int
+    quota_used_percent: Optional[float] = None
+    limits: StorageLimitsMetrics
+    counts: StorageEntityCounts
+
+
+class StorageCleanupRequest(BaseModel):
+    """Options for manual temporary and orphan storage cleanup."""
+
+    clean_temporary: bool = True
+    clean_orphans: bool = False
+    prune_missing_records: bool = False
+
+
+class StorageCleanupResponse(BaseModel):
+    """Summary of reclaimed storage items and refreshed storage metrics."""
+
+    removed_temp_items: int
+    removed_orphan_files: int
+    pruned_missing_records: int
+    freed_bytes: int
+    storage: StorageStatsResponse
+
+
+class StoragePruneRequest(BaseModel):
+    """Criteria for pruning oldest media library files to reclaim disk space."""
+
+    older_than_days: Optional[int] = Field(default=None, ge=0, le=3650)
+    keep_latest: Optional[int] = Field(default=None, ge=0, le=10000)
+    target_free_mb: Optional[int] = Field(default=None, ge=1, le=1048576)
+
+    @model_validator(mode="after")
+    def _require_criterion(self) -> "StoragePruneRequest":
+        if (
+            self.older_than_days is None
+            and self.keep_latest is None
+            and self.target_free_mb is None
+        ):
+            raise ValueError(
+                "At least one criterion (older_than_days, keep_latest, or target_free_mb) is required."
+            )
+        return self
+
+
+class StoragePruneResponse(BaseModel):
+    """Summary of pruned media files and refreshed storage metrics."""
+
+    deleted_files: int
+    freed_bytes: int
+    storage: StorageStatsResponse
 
 
 class HealthResponse(BaseModel):

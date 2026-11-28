@@ -262,3 +262,45 @@ export function isTaskCancellable(status: TaskStatus): boolean {
 export function isTaskTerminal(status: TaskStatus): boolean {
   return TERMINAL_TASK_STATUSES.has(status);
 }
+
+/**
+ * Format an ISO-8601 timestamp into a compact human-readable local date/time string.
+ */
+export function formatDateTime(isoString: string | null | undefined): string {
+  if (!isoString) {
+    return '--';
+  }
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return '--';
+  }
+  return date.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/**
+ * Format pixel dimensions into a compact resolution label (e.g. '1920x1080').
+ */
+export function formatResolutionLabel(
+  width: number | null | undefined,
+  height: number | null | undefined,
+): string | null {
+  if (
+    width === null ||
+    width === undefined ||
+    height === null ||
+    height === undefined ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return `${Math.round(width)}x${Math.round(height)}`;
+}

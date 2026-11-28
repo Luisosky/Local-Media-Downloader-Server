@@ -18,6 +18,10 @@ class InsufficientDiskSpaceError(RuntimeError):
     """Raised when free disk space is below the configured threshold."""
 
 
+class StorageQuotaExceededError(InsufficientDiskSpaceError):
+    """Raised when managed storage usage exceeds the configured quota."""
+
+
 ALLOWED_VIDEO_CONTAINERS = frozenset({"mp4", "mkv", "webm"})
 ALLOWED_AUDIO_CONTAINERS = frozenset({"mp3", "m4a", "opus", "flac", "wav"})
 ALLOWED_QUALITIES = frozenset(

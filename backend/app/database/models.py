@@ -1,7 +1,4 @@
-"""In-memory domain models for Phase 1.
-
-SQLite persistence and schema migrations will be wired in Phase 4.
-"""
+"""Domain models persisted in SQLite and used across services and workers."""
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone

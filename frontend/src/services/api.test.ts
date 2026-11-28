@@ -9,14 +9,25 @@ import {
   ApiError,
   analyzeUrl,
   cancelDownload,
+  clearDownloadHistory,
   createDownload,
+  deleteDownload,
+  deleteFile,
   getApiBaseUrl,
   getDownload,
   getDownloadsEventsUrl,
+  getFile,
   getFileDownloadUrl,
+  getFileStreamUrl,
+  getFileThumbnailUrl,
   getHealth,
+  getStorageStats,
   listDownloads,
+  listDownloadsHistory,
+  listFiles,
+  pruneStorage,
   resolveApiBaseUrl,
+  runStorageCleanup,
 } from './api';
 
 describe('resolveApiBaseUrl', () => {
@@ -461,5 +472,189 @@ describe('API client requests', () => {
     expect(getFileDownloadUrl('abcdef1234567890')).toBe(
       'http://192.168.1.50:8000/api/files/abcdef1234567890/download',
     );
+    expect(getFileStreamUrl('abcdef1234567890')).toBe(
+      'http://192.168.1.50:8000/api/files/abcdef1234567890/download?inline=true',
+    );
+    expect(getFileThumbnailUrl('abcdef1234567890')).toBe(
+      'http://192.168.1.50:8000/api/files/abcdef1234567890/thumbnail',
+    );
+  });
+
+  it('lists library files with query params and parses X-Total-Count header', async () => {
+    const sampleFile = {
+      id: '0123456789abcdef0123456789abcdef',
+      task_id: 'abcdef0123456789abcdef0123456789',
+      title: 'Demo Video',
+      filename: 'Demo Video.mp4',
+      media_type: 'video',
+      extension: 'mp4',
+      size_bytes: 1024,
+      duration_seconds: 60,
+      video_codec: 'h264',
+      audio_codec: 'aac',
+      width: 1920,
+      height: 1080,
+      has_thumbnail: true,
+      thumbnail_url: '/api/files/0123456789abcdef0123456789abcdef/thumbnail',
+      download_url: '/api/files/0123456789abcdef0123456789abcdef/download',
+      stream_url: '/api/files/0123456789abcdef0123456789abcdef/download?inline=true',
+      file_exists: true,
+      created_at: '2026-11-28T00:00:00Z',
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify([sampleFile]), {
+        status: 200,
+        headers: { 'X-Total-Count': '42' },
+      }),
+    );
+
+    const res = await listFiles({
+      media_type: 'video',
+      q: 'demo',
+      sort: 'largest',
+      limit: 10,
+      offset: 20,
+    });
+
+    expect(res.total).toBe(42);
+    expect(res.items).toEqual([sampleFile]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/files?media_type=video&q=demo&sort=largest&limit=10&offset=20',
+      { method: 'GET', signal: undefined },
+    );
+  });
+
+  it('fetches and deletes a single library file', async () => {
+    const fileId = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: fileId, title: 'Clip' }), { status: 200 }),
+    );
+    const fetched = await getFile(fileId);
+    expect(fetched.id).toBe(fileId);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: fileId, deleted: true, freed_bytes: 4096 }), {
+        status: 200,
+      }),
+    );
+    const deleted = await deleteFile(fileId);
+    expect(deleted).toEqual({ id: fileId, deleted: true, freed_bytes: 4096 });
+    expect(fetchMock).toHaveBeenLastCalledWith(`/api/files/${fileId}`, {
+      method: 'DELETE',
+      signal: undefined,
+    });
+  });
+
+  it('queries download history, deletes a task, and clears history', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'X-Total-Count': '7' },
+      }),
+    );
+    const hist = await listDownloadsHistory({ status: 'failed', q: 'err', limit: 15, offset: 0 });
+    expect(hist.total).toBe(7);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/downloads?status=failed&q=err&limit=15&offset=0',
+      { method: 'GET', signal: undefined },
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 'task1', deleted: true, freed_bytes: 512 }), {
+        status: 200,
+      }),
+    );
+    const del = await deleteDownload('task1', { deleteFile: true });
+    expect(del.freed_bytes).toBe(512);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/downloads/task1?delete_file=true', {
+      method: 'DELETE',
+      signal: undefined,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ deleted_count: 3 }), { status: 200 }),
+    );
+    const cleared = await clearDownloadHistory('failed');
+    expect(cleared.deleted_count).toBe(3);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/downloads?status=failed', {
+      method: 'DELETE',
+      signal: undefined,
+    });
+  });
+
+  it('fetches storage stats, runs cleanup, and prunes library files', async () => {
+    const mockStats = {
+      status: 'ok',
+      warnings: [],
+      disk: { total_bytes: 1000, used_bytes: 200, free_bytes: 800, used_percent: 20 },
+      directories: {
+        downloads: { bytes: 100, file_count: 1 },
+        temporary: { bytes: 0, file_count: 0 },
+        thumbnails: { bytes: 10, file_count: 1 },
+        database: { bytes: 50, file_count: 1 },
+      },
+      managed_total_bytes: 160,
+      quota_used_bytes: 110,
+      quota_used_percent: null,
+      limits: {
+        min_free_disk_mb: 1024,
+        max_storage_mb: 0,
+        max_filesize_mb: 2048,
+        temp_cleanup_interval_seconds: 900,
+        temp_file_max_age_seconds: 3600,
+      },
+      counts: {
+        files_total: 1,
+        video_files: 1,
+        audio_files: 0,
+        tasks_total: 1,
+        tasks_active: 0,
+        tasks_completed: 1,
+        tasks_failed: 0,
+        tasks_cancelled: 0,
+      },
+    };
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(mockStats), { status: 200 }),
+    );
+    const stats = await getStorageStats();
+    expect(stats.status).toBe('ok');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          removed_temp_items: 2,
+          removed_orphan_files: 1,
+          pruned_missing_records: 0,
+          freed_bytes: 2048,
+          storage: mockStats,
+        }),
+        { status: 200 },
+      ),
+    );
+    const cleanup = await runStorageCleanup({ clean_temporary: true, clean_orphans: true });
+    expect(cleanup.removed_temp_items).toBe(2);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/storage/cleanup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clean_temporary: true, clean_orphans: true }),
+      signal: undefined,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ deleted_files: 1, freed_bytes: 100, storage: mockStats }),
+        { status: 200 },
+      ),
+    );
+    const pruned = await pruneStorage({ keep_latest: 5 });
+    expect(pruned.deleted_files).toBe(1);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/storage/prune', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keep_latest: 5 }),
+      signal: undefined,
+    });
   });
 });

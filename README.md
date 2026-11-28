@@ -22,17 +22,25 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 6. La interfaz recibe progreso, velocidad, ETA y estado en tiempo real vía **SSE**.
 7. Al finalizar, el archivo queda disponible en la biblioteca para reproducir o descargar (`GET /api/files/{id}/download`).
 
-## Endpoints base sugeridos
+## Endpoints disponibles
 
 * `POST /api/analyze` — Analiza una URL y retorna metadatos y formatos.
-* `POST /api/downloads` — Registra y encola una tarea de descarga.
-* `GET /api/downloads` — Lista tareas y estados actuales.
+* `POST /api/downloads` — Registra en SQLite y encola una tarea de descarga (valida espacio libre y cuota).
+* `GET /api/downloads` — Lista el historial y estado de tareas con filtros (`status`, `media_type`, `q`, `limit`, `offset`) y cabecera `X-Total-Count`.
+* `DELETE /api/downloads` — Limpia el historial de tareas terminales (`completed`, `failed`, `cancelled`, opcionalmente filtrado por `status`).
 * `GET /api/downloads/events` — Transmite vía **SSE** el snapshot inicial (`snapshot`) y actualizaciones en tiempo real (`task_update`) de toda la cola.
 * `GET /api/downloads/{id}` — Consulta el detalle de una tarea.
+* `DELETE /api/downloads/{id}` — Elimina una tarea terminal del historial (`?delete_file=true` también borra el archivo asociado).
 * `GET /api/downloads/{id}/events` — Transmite vía **SSE** los eventos `task_update` de una tarea específica hasta alcanzar un estado terminal.
 * `POST /api/downloads/{id}/cancel` — Cancela una tarea activa o en cola.
-* `GET /api/files` — Lista archivos descargados y metadatos.
-* `GET /api/files/{id}/download` — Entrega el archivo final.
+* `GET /api/files` — Lista archivos descargados con búsqueda, filtros (`media_type`, `q`, `sort`, `limit`, `offset`) y cabecera `X-Total-Count`.
+* `GET /api/files/{id}` — Consulta metadatos y disponibilidad en disco de un archivo.
+* `GET /api/files/{id}/download` — Entrega el archivo final (`?inline=true` para reproducción directa en navegador con soporte HTTP `Range`).
+* `GET /api/files/{id}/thumbnail` — Sirve la miniatura local extraída del archivo.
+* `DELETE /api/files/{id}` — Elimina el archivo físico, su miniatura y su registro en SQLite.
+* `GET /api/storage` — Métricas de disco, desglose por directorio (`downloads`, `temporary`, `thumbnails`, `database`), cuotas, alertas y conteos.
+* `POST /api/storage/cleanup` — Limpieza segura de temporales inactivos, archivos huérfanos no referenciados y registros colgantes en SQLite.
+* `POST /api/storage/prune` — Recuperación de espacio eliminando los archivos más antiguos (`keep_latest`, `older_than_days` o `target_free_mb`).
 
 ## Estructura del proyecto
 
@@ -48,6 +56,7 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │   ├── requirements.txt
 │   ├── requirements-dev.txt
 │   ├── tests/
+│   │   ├── test_library_and_admin.py
 │   │   ├── test_media_service.py
 │   │   ├── test_security.py
 │   │   ├── test_sse_and_storage.py
@@ -60,18 +69,21 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       │   ├── analyze.py
 │       │   ├── downloads.py
 │       │   ├── files.py
-│       │   └── schemas.py
+│       │   ├── schemas.py
+│       │   └── storage.py
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── ytdlp_service.py
 │       │   ├── media_service.py
-│       │   └── gallery_service.py
+│       │   ├── gallery_service.py
+│       │   └── storage_service.py
 │       ├── workers/
 │       │   ├── __init__.py
 │       │   └── download_worker.py
 │       ├── database/
 │       │   ├── __init__.py
-│       │   └── models.py
+│       │   ├── models.py
+│       │   └── sqlite.py
 │       └── core/
 │           ├── __init__.py
 │           ├── config.py
@@ -95,7 +107,9 @@ Aplicación web local de descargas multimedia para red doméstica o de oficina. 
 │       │   ├── ServerStatusBadge.svelte
 │       │   └── UrlAnalyzerForm.svelte
 │       ├── pages/
-│       │   └── AnalyzerPage.svelte
+│       │   ├── AdminPage.svelte
+│       │   ├── AnalyzerPage.svelte
+│       │   └── LibraryPage.svelte
 │       ├── services/
 │       │   ├── api.ts
 │       │   ├── api.test.ts
@@ -148,6 +162,13 @@ npm run dev
 * **Progreso en tiempo real vía SSE:** La cola se suscribe a `GET /api/downloads/events` para recibir el snapshot inicial y eventos `task_update` con porcentaje, bytes descargados/totales, velocidad y ETA sin recargar la página (también funciona desde la LAN a través del proxy de Vite).
 * **Cancelación en cola o en ejecución:** Las tareas en estado `queued`, `downloading` o `processing` pueden cancelarse en vivo mediante `POST /api/downloads/{id}/cancel`, deteniendo el proceso de descarga/postprocesado y limpiando su carpeta temporal.
 * **Aislamiento temporal/final y limpieza al inicio:** Las descargas activas operan de forma aislada dentro de `storage/temporary/<task_id>/` y promueven atómicamente el archivo y la miniatura a `storage/downloads/` y `storage/thumbnails/` solo al completarse; al arrancar, el worker elimina restos huérfanos en `storage/temporary/` conservando `.gitkeep`.
+
+### Capacidades de Biblioteca y Administración (Fase 4)
+
+* **Historial y biblioteca persistentes en SQLite (`WAL`):** Tareas (`download_tasks`) y archivos (`media_files`) persisten en `storage/database/downloader.db` con migraciones de esquema. Al reiniciar el servidor, las tareas interrumpidas se reconcilian automáticamente sin quedar atascadas.
+* **Biblioteca multimedia completa:** Búsqueda, filtro por video/audio, ordenación, paginación, miniaturas locales (`/api/files/{id}/thumbnail`), reproducción en línea con soporte HTTP `Range` (`?inline=true`), descarga directa y borrado seguro con confirmación.
+* **Limpieza automática y manual de temporales:** Barrido al inicio, barrido periódico configurable (`TEMP_CLEANUP_INTERVAL_SECONDS` / `TEMP_FILE_MAX_AGE_SECONDS`) y endpoint manual (`POST /api/storage/cleanup`) que protege las descargas activas y los archivos `.gitkeep`.
+* **Control de espacio y cuotas:** Panel de métricas por disco y directorio (`GET /api/storage`), cuota máxima administrada opcional (`MAX_STORAGE_MB`), verificación de `MAX_FILESIZE_MB` antes de promover archivos y poda controlada de archivos antiguos (`POST /api/storage/prune`).
 
 ### Opción B: Docker Compose
 

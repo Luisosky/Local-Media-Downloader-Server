@@ -43,10 +43,14 @@ class Settings(BaseSettings):
     max_concurrent_downloads: int = Field(default=2, ge=1, le=8)
     max_filesize_mb: int = Field(default=2048, ge=0)
     min_free_disk_mb: int = Field(default=1024, ge=0)
+    max_storage_mb: int = Field(default=0, ge=0)
+    temp_cleanup_interval_seconds: int = Field(default=900, ge=0, le=86400)
+    temp_file_max_age_seconds: int = Field(default=3600, ge=0, le=604800)
     analyze_timeout_seconds: int = Field(default=30, ge=5, le=300)
     download_timeout_seconds: int = Field(default=3600, ge=30, le=86400)
     sse_heartbeat_seconds: float = Field(default=15.0, ge=0.1, le=300.0)
     sse_progress_interval_seconds: float = Field(default=0.2, ge=0.0, le=5.0)
+    sse_snapshot_limit: int = Field(default=50, ge=1, le=500)
 
     ffmpeg_location: Optional[str] = None
     allow_private_urls: bool = False

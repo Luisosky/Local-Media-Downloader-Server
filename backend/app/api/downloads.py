@@ -1,19 +1,24 @@
-"""Download queue API router."""
+"""Download queue and SQLite history API router."""
 
 import asyncio
 import json
 from typing import Any, AsyncIterator, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from app.api.schemas import CreateDownloadRequest, DownloadTaskResponse
+from app.api.schemas import (
+    ClearHistoryResponse,
+    CreateDownloadRequest,
+    DeleteTaskResponse,
+    DownloadTaskResponse,
+)
 from app.core.security import (
     InsufficientDiskSpaceError,
     SecurityValidationError,
     validate_media_url,
 )
-from app.database.models import TaskStatus
+from app.database.models import MediaType, TaskStatus
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
@@ -82,6 +87,7 @@ async def _iter_worker_events(
         next_keepalive = loop.time() + heartbeat_seconds
         if (
             filter_task_id is not None
+            and event["event"] == "task_update"
             and event["data"]["task"]["status"] in _TERMINAL_STATUSES
         ):
             break
@@ -113,14 +119,39 @@ async def create_download(
 @router.get("", response_model=list[DownloadTaskResponse])
 async def list_downloads(
     request: Request,
+    response: Response,
     status: Optional[TaskStatus] = Query(default=None),
+    media_type: Optional[MediaType] = Query(default=None),
+    q: Optional[str] = Query(default=None, max_length=200),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DownloadTaskResponse]:
-    """List download tasks and their current statuses."""
+    """List download tasks with optional filtering, search, and pagination."""
     worker = request.app.state.download_worker
-    return [
-        DownloadTaskResponse.from_model(task)
-        for task in worker.list_tasks(status=status)
-    ]
+    tasks, total = worker.list_tasks_with_total(
+        status=status,
+        media_type=media_type,
+        query=q,
+        limit=limit,
+        offset=offset,
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return [DownloadTaskResponse.from_model(task) for task in tasks]
+
+
+@router.delete("", response_model=ClearHistoryResponse)
+async def clear_download_history(
+    request: Request,
+    status: Optional[TaskStatus] = Query(default=None),
+) -> ClearHistoryResponse:
+    """Clear terminal download tasks (completed, failed, cancelled) from history."""
+    worker = request.app.state.download_worker
+    try:
+        deleted_count = worker.clear_history(status=status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return ClearHistoryResponse(deleted_count=deleted_count)
 
 
 @router.get("/events")
@@ -219,3 +250,27 @@ async def cancel_download(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return DownloadTaskResponse.from_model(task)
+
+
+@router.delete("/{download_id}", response_model=DeleteTaskResponse)
+async def delete_download(
+    download_id: str,
+    request: Request,
+    delete_file: bool = Query(default=False),
+) -> DeleteTaskResponse:
+    """Delete a terminal download task from SQLite history."""
+    worker = request.app.state.download_worker
+    try:
+        deleted, freed_bytes = worker.delete_task(download_id, delete_file=delete_file)
+    except SecurityValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Download task not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return DeleteTaskResponse(
+        id=download_id,
+        deleted=deleted,
+        freed_bytes=freed_bytes,
+    )

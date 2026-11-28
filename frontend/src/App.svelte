@@ -4,6 +4,14 @@
   import { ApiError, getHealth } from './services/api';
   import ServerStatusBadge from './components/ServerStatusBadge.svelte';
   import AnalyzerPage from './pages/AnalyzerPage.svelte';
+  import LibraryPage from './pages/LibraryPage.svelte';
+  import AdminPage from './pages/AdminPage.svelte';
+
+  type AppTab = 'downloads' | 'library' | 'admin';
+
+  let activeTab = $state<AppTab>('downloads');
+  let libraryRefreshTrigger = $state(0);
+  let adminRefreshTrigger = $state(0);
 
   let health = $state<HealthResponse | null>(null);
   let healthLoading = $state(false);
@@ -29,6 +37,19 @@
         queue: stats,
       };
     }
+  }
+
+  function onTaskSettled() {
+    libraryRefreshTrigger += 1;
+    adminRefreshTrigger += 1;
+  }
+
+  function onLibraryMutated() {
+    adminRefreshTrigger += 1;
+  }
+
+  function onAdminMutated() {
+    libraryRefreshTrigger += 1;
   }
 
   async function fetchHealth() {
@@ -118,7 +139,7 @@
             Local Media Downloader
           </h1>
           <p class="text-xs text-slate-400">
-            LAN media analyzer &amp; live SSE download queue
+            LAN media analyzer, live SSE queue, library &amp; storage control
           </p>
         </div>
       </div>
@@ -130,19 +151,63 @@
         onRefresh={() => void fetchHealth()}
       />
     </div>
+
+    <div class="border-t border-slate-800/60 bg-slate-950/75">
+      <nav
+        aria-label="Primary sections"
+        class="mx-auto flex max-w-6xl items-center gap-1.5 overflow-x-auto px-4 py-2 sm:px-6 lg:px-8"
+      >
+        {#each [
+          { id: 'downloads' as const, label: 'Downloads & Queue' },
+          { id: 'library' as const, label: 'Media Library' },
+          { id: 'admin' as const, label: 'Storage & Admin' },
+        ] as tab (tab.id)}
+          <button
+            type="button"
+            onclick={() => (activeTab = tab.id)}
+            aria-current={activeTab === tab.id ? 'page' : undefined}
+            class={`whitespace-nowrap rounded-xl px-3.5 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+              activeTab === tab.id
+                ? 'border border-sky-500/40 bg-sky-500/15 text-sky-200 shadow-sm'
+                : 'border border-transparent text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+            }`}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </nav>
+    </div>
   </header>
 
   <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-    <AnalyzerPage {onQueueStatsChange} />
+    <div class={activeTab === 'downloads' ? '' : 'hidden'}>
+      <AnalyzerPage {onQueueStatsChange} {onTaskSettled} />
+    </div>
+
+    {#if activeTab === 'library'}
+      <LibraryPage
+        active={activeTab === 'library'}
+        refreshTrigger={libraryRefreshTrigger}
+        {onLibraryMutated}
+      />
+    {/if}
+
+    {#if activeTab === 'admin'}
+      <AdminPage
+        active={activeTab === 'admin'}
+        refreshTrigger={adminRefreshTrigger}
+        onDataMutated={onAdminMutated}
+      />
+    {/if}
   </main>
 
   <footer class="border-t border-slate-800/70 bg-slate-950/60">
     <div class="mx-auto flex max-w-6xl flex-col gap-1 px-4 py-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
       <p>
-        Local Media Downloader · Operating on your local LAN server (yt-dlp + FFmpeg).
+        Local Media Downloader · Operating on your local LAN server (yt-dlp + FFmpeg + SQLite).
       </p>
       <p class="text-slate-500">
-        Phase 3 · Live SSE downloads &amp; cancellation (next: Phase 4 SQLite library &amp; cleanup)
+        Phase 4 · SQLite history, media library, temporary cleanup &amp; storage control
       </p>
     </div>
   </footer>
